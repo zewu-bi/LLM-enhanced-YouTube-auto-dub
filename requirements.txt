@@ -1,0 +1,13 @@
+yt-dlp
+faster-whisper
+torch
+edge-tts
+httpx
+beautifulsoup4
+browserforge
+librosa
+numpy
+soundfile
+tqdm
+pathlib
+typing-extensions
