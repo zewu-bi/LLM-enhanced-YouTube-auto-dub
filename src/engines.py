@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import gc
 import json
 import random
@@ -10,10 +9,9 @@ import re
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import edge_tts
-import numpy as np
 import torch
 
 from src.core_utils import ModelLoadError, TTSError, TranscriptionError, TranslationError, _handleError
@@ -31,17 +29,15 @@ for directory_path in [CACHE_DIR, OUTPUT_DIR, TEMP_DIR]:
 SAMPLE_RATE = 24000
 AUDIO_CHANNELS = 1
 DEFAULT_VOICE = "en-US-AriaNeural"
+ENGLISH_DISPLAY_MAX_CHARS = 42
+ENGLISH_DISPLAY_MAX_WORDS = 10
+CHINESE_DISPLAY_MAX_CHARS = 18
 
-LEADING_CONNECTORS = [
-    "and", "but", "or", "so", "because", "when", "while", "if", "then", "that", "which", "who",
-    "whose", "where", "after", "before", "since", "although", "though", "unless", "until", "as",
-    "instead", "instead of", "for example", "like", "such as", "to", "in order to", "so that",
-]
-TRAILING_INCOMPLETE_WORDS = {
-    "and", "but", "or", "so", "because", "when", "if", "then", "that", "which", "who", "whose",
-    "where", "after", "before", "since", "although", "though", "unless", "until", "as", "to", "of",
-    "for", "with", "into", "from", "than", "like", "instead",
-}
+TIMING_FILL_LOWER = 0.86
+TIMING_FILL_IDEAL = 0.95
+TIMING_FILL_UPPER = 1.03
+TIMING_SHORT_EPS = 0.08
+TIMING_LONG_EPS = 0.06
 
 
 def _select_optimal_whisper_model(device: str = "cpu") -> str:
@@ -103,83 +99,254 @@ class ConfigManager:
         return pool
 
 
+
 def _looks_chinese(s: str) -> bool:
-    return any("\u4e00" <= ch <= "\u9fff" for ch in s or "")
+    return any("\u4e00" <= ch <= "\u9fff" for ch in s)
 
 
-def _normalize_space(text: str) -> str:
-    text = re.sub(r"\s+", " ", (text or "").strip())
-    text = re.sub(r"\s+([,.!?;:，。！？；：])", r"\1", text)
-    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
-    return text.strip()
+
+def normalize_text(text: str) -> str:
+    out = re.sub(r"\s+", " ", str(text or "").strip())
+    out = out.replace("“", '"').replace("”", '"').replace("’", "'")
+    return out.strip()
 
 
-def _window_style_label(duration: float) -> str:
-    if duration < 2.2:
-        return "very concise"
-    if duration < 3.6:
-        return "concise"
-    if duration < 6.0:
-        return "natural"
-    return "slightly fuller"
 
 
-def _starts_with_connector(text: str) -> bool:
-    probe = re.sub(r'^[\s"“”‘’\-–—,;:()\[\]{}]+', "", (text or "").lower())
-    for phrase in sorted(LEADING_CONNECTORS, key=len, reverse=True):
-        if probe == phrase or probe.startswith(phrase + " "):
-            return True
-    return False
+
+_META_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:translation|translated text|target text|current translation|revised translation|revision|result)"
+    r"(?:\s+is)?"
+    r"|"
+    r"(?:当前|本句|这一句)?(?:译文|翻译)(?:修订)?(?:结果)?(?:是|为)?"
+    r"|"
+    r"(?:修订后|修订版|译文修订|翻译结果|修订结果)"
+    r")\s*[：:]\s*",
+    flags=re.I,
+)
+
+_META_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:source|duration|timing|note|context|translation|translated text|target text|current translation|revised translation|revision|result)"
+    r"(?:\s+is)?"
+    r"|"
+    r"(?:当前|本句|这一句)?(?:译文|翻译)(?:修订)?(?:结果)?(?:是|为)?"
+    r"|"
+    r"(?:修订后|修订版|译文修订|翻译结果|修订结果)"
+    r")\s*(?:[：:]|$)",
+    flags=re.I,
+)
 
 
-def _ends_with_sentence_punct(text: str) -> bool:
-    return bool(re.search(r"[.!?…。！？]['\")\]”’]*\s*$", text or ""))
+def _strip_meta_prefixes(text: str) -> str:
+    out = str(text or "").strip()
+    prev = None
+    while out and out != prev:
+        prev = out
+        out = _META_PREFIX_RE.sub("", out).strip()
+    return out
 
+def clean_translation_text(text: str, fallback: str = "") -> str:
+    if text is None:
+        return normalize_text(fallback)
+    out = str(text).strip()
+    out = re.sub(r"^```(?:text|json)?", "", out).strip()
+    out = re.sub(r"```$", "", out).strip()
+    out = _strip_meta_prefixes(out)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        usable = [_strip_meta_prefixes(ln) for ln in lines if not _META_LINE_RE.match(ln)]
+        usable = [ln for ln in usable if ln]
+        if usable:
+            out = " ".join(usable)
+        else:
+            out = ""
+    else:
+        out = _strip_meta_prefixes(out)
+    out = out.strip().strip('"')
+    out = re.sub(r"\s+", " ", out)
+    return out or normalize_text(fallback)
 
-def _looks_incomplete_tail(text: str) -> bool:
-    text = (text or "").strip()
+def estimate_speech_seconds(text: str) -> float:
+    text = normalize_text(text)
     if not text:
+        return 0.0
+    cjk_chars = len(re.findall(r"[一-鿿]", text))
+    latin_words = len(re.findall(r"[A-Za-zÀ-ÿ0-9']+", text))
+    compact_len = len(re.sub(r"\s+", "", text))
+    punctuation_count = len(re.findall(r"[,.!?;:，。！？；：…]", text))
+    if cjk_chars >= max(6, latin_words * 2):
+        estimated = cjk_chars / 4.8
+    else:
+        estimated = max(latin_words / 2.85, compact_len / 14.5)
+    estimated += punctuation_count * 0.08
+    return max(0.15, estimated)
+
+
+
+def _norm_cmp(text: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", (text or "").lower())
+
+
+
+def _overlap_ratio(a: str, b: str) -> float:
+    a2, b2 = _norm_cmp(a), _norm_cmp(b)
+    if not a2 or not b2:
+        return 0.0
+    return SequenceMatcher(None, a2, b2).ratio()
+
+
+
+def _join_segment_texts(items: List[Dict]) -> str:
+    return normalize_text(" ".join((s.get("text") or "").strip() for s in items))
+
+
+_STRONG_SENT_END_RE = re.compile(r"[.!?。！？…][\'\"\)\]]*$")
+_SOFT_BREAK_RE = re.compile(r"[,;:，；：]\s*$")
+
+
+
+def _ends_sentence(text: str) -> bool:
+    text = normalize_text(text)
+    return bool(text and _STRONG_SENT_END_RE.search(text))
+
+
+
+def _ends_soft_break(text: str) -> bool:
+    text = normalize_text(text)
+    return bool(text and _SOFT_BREAK_RE.search(text))
+
+
+_EN_DANGLING_END_WORDS = {
+    'and', 'or', 'but', 'so', 'yet', 'nor', 'to', 'of', 'for', 'with', 'in', 'on', 'at', 'from',
+    'by', 'as', 'than', 'that', 'which', 'who', 'whom', 'whose', 'when', 'while', 'if', 'because',
+    'though', 'although', 'since', 'into', 'onto', 'over', 'under', 'about', 'through'
+}
+_EN_FOLLOW_UNIT_WORDS = {'bit', 'bits', 'byte', 'bytes', 'year', 'years', 'day', 'days', 'hour', 'hours', 'minute', 'minutes', 'percent', '%'}
+_ZH_DANGLING_END_CHARS = set('和与及并或而但且由对把将向给为因在从比')
+
+
+def _ends_with_english_dangling_word(text: str) -> bool:
+    words = re.findall(r"[A-Za-zÀ-ÿ0-9%']+", normalize_text(text).lower())
+    return bool(words and words[-1] in _EN_DANGLING_END_WORDS)
+
+
+def _starts_with_lowercase_continuation(text: str) -> bool:
+    t = normalize_text(text)
+    return bool(t and re.match(r"^[a-z0-9(\"']", t))
+
+
+def _ends_with_dangling_cjk_char(text: str) -> bool:
+    t = normalize_text(text)
+    return bool(t and t[-1] in _ZH_DANGLING_END_CHARS)
+
+
+def _should_stitch_chunk_boundary(prev_text: str, next_text: str) -> bool:
+    prev = normalize_text(prev_text)
+    nxt = normalize_text(next_text)
+    if not prev or not nxt or _ends_sentence(prev):
         return False
-    if re.search(r"[,;:，；：]\s*$", text):
+    if prev.endswith(('—', '-', '–', ':', '：', '(', '（', '/')):
         return True
-    if _ends_with_sentence_punct(text):
-        return False
-    tokens = re.findall(r"[A-Za-z']+", text.lower())
-    if tokens and tokens[-1] in TRAILING_INCOMPLETE_WORDS:
+    if _ends_with_english_dangling_word(prev) or _ends_with_dangling_cjk_char(prev):
         return True
-    if re.search(r"(?:instead of|because|when|if|so that|in order to)\s*$", text.lower()):
+    if re.search(r"[,;:，；：]$", prev) and _starts_with_lowercase_continuation(nxt):
         return True
-    if text.count('"') % 2 == 1 or text.count("“") != text.count("”"):
+    if re.search(r"[A-Za-z]$", prev) and _starts_with_lowercase_continuation(nxt):
         return True
     return False
 
 
-def _translation_common_prefix_chars(a: str, b: str) -> int:
-    n = min(len(a), len(b))
+def stitch_bad_chunk_boundaries(chunks: List[Dict], max_gap: float = 0.42, max_duration: float = 12.0) -> List[Dict]:
+    if not chunks:
+        return []
+    ordered = [dict(ch) for ch in sorted(chunks, key=lambda x: float(x.get('start', 0.0)))]
+    stitched: List[Dict] = []
     i = 0
-    while i < n and a[i] == b[i]:
+    while i < len(ordered):
+        cur = dict(ordered[i])
+        while i + 1 < len(ordered):
+            nxt = ordered[i + 1]
+            gap = max(0.0, float(nxt.get('start', cur.get('end', 0.0))) - float(cur.get('end', 0.0)))
+            combined_dur = max(0.01, float(nxt.get('end', 0.0)) - float(cur.get('start', 0.0)))
+            if gap > max_gap or combined_dur > max_duration:
+                break
+            if not _should_stitch_chunk_boundary(cur.get('text', ''), nxt.get('text', '')):
+                break
+            cur = {
+                'start': float(cur.get('start', 0.0)),
+                'end': float(nxt.get('end', cur.get('end', 0.0))),
+                'text': _join_segment_texts([cur, nxt]),
+            }
+            i += 1
+        stitched.append(cur)
         i += 1
-    return i
+    return stitched
 
 
-def _text_similarity(a: str, b: str) -> float:
-    if not a or not b:
-        return 0.0
-    return SequenceMatcher(None, a, b).ratio()
+def _normalize_compact_cjk(text: str) -> str:
+    return re.sub(r"\s+", '', normalize_text(text))
 
 
-def _is_retryable_tts_error(exc: Exception) -> bool:
-    msg = str(exc)
-    markers = [
-        "503",
-        "Invalid response status",
-        "WSServerHandshakeError",
-        "temporarily unavailable",
-        "Server disconnected",
-        "Cannot connect",
-        "timeout",
-    ]
-    return any(marker.lower() in msg.lower() for marker in markers)
+def _trim_compact_suffix(raw: str, compact_suffix: str) -> str:
+    compact_suffix = compact_suffix or ''
+    if not compact_suffix:
+        return normalize_text(raw)
+    out = list(str(raw or ''))
+    remain = len(compact_suffix)
+    idx = len(out) - 1
+    while idx >= 0 and remain > 0:
+        if out[idx].isspace():
+            idx -= 1
+            continue
+        remain -= 1
+        idx -= 1
+    trimmed = ''.join(out[:idx + 1]).rstrip('—-–:：,，;； ')
+    return normalize_text(trimmed)
+
+
+def _boundary_overlap_compact(prev_text: str, next_text: str, max_chars: int = 8) -> str:
+    a = _normalize_compact_cjk(prev_text)
+    b = _normalize_compact_cjk(next_text)
+    max_len = min(max_chars, len(a), len(b))
+    best = ''
+    for k in range(2, max_len + 1):
+        cand = b[:k]
+        if a.endswith(cand):
+            best = cand
+    return best
+
+
+def light_adjacent_repeat_cleanup(chunks: List[Dict], translated_texts: List[str], target_lang: str) -> List[str]:
+    if not translated_texts or len(translated_texts) < 2:
+        return translated_texts
+    refined = list(translated_texts)
+    total = min(len(chunks), len(refined))
+    normalized_target = (target_lang or '').lower()
+    prefer_cjk = normalized_target.startswith('zh') or normalized_target in {'ja', 'ko'}
+    for i in range(total - 1):
+        src1 = normalize_text(chunks[i].get('text', ''))
+        src2 = normalize_text(chunks[i + 1].get('text', ''))
+        cur1 = clean_translation_text(refined[i], src1)
+        cur2 = clean_translation_text(refined[i + 1], src2)
+        if not src1 or not src2 or not cur1 or not cur2:
+            continue
+        if _overlap_ratio(src1, src2) >= 0.45:
+            continue
+        if prefer_cjk:
+            overlap = _boundary_overlap_compact(cur1, cur2, max_chars=8)
+            if len(overlap) >= 2:
+                trimmed = _trim_compact_suffix(cur1, overlap)
+                if trimmed and estimate_speech_seconds(trimmed) >= 0.45 and len(_normalize_compact_cjk(trimmed)) >= 4:
+                    refined[i] = trimmed
+                    continue
+        if _overlap_ratio(cur1, cur2) > 0.86:
+            if estimate_speech_seconds(cur1) <= estimate_speech_seconds(cur2):
+                refined[i + 1] = ''
+            else:
+                refined[i] = ''
+    return refined
 
 
 class Engine:
@@ -228,118 +395,7 @@ class Engine:
 
     def transcribe(self, audio_path: Path, source_lang: Optional[str] = None) -> List[Dict]:
         segments, _ = self.asrModel.transcribe(str(audio_path), word_timestamps=False, language=source_lang)
-        return [{"start": s.start, "end": s.end, "text": _normalize_space(s.text)} for s in segments if _normalize_space(s.text)]
-
-    def semanticChunkSafe(self, segments: List[Dict], source_lang: Optional[str] = None) -> List[Dict]:
-        if not segments:
-            return []
-        if self.translator_backend != "llm":
-            return smartChunk(segments)
-        try:
-            return self.semanticChunk(segments, source_lang=source_lang)
-        except Exception as e:
-            print(f"[!] Semantic chunking failed, falling back to rule-based chunking: {e}")
-            return smartChunk(segments)
-
-    def semanticChunk(self, segments: List[Dict], source_lang: Optional[str] = None) -> List[Dict]:
-        cleaned = []
-        for i, seg in enumerate(segments):
-            text = _normalize_space(seg.get("text", ""))
-            if not text:
-                continue
-            cleaned.append(
-                {
-                    "id": i,
-                    "start": float(seg["start"]),
-                    "end": float(seg["end"]),
-                    "dur": max(0.01, float(seg["end"]) - float(seg["start"])),
-                    "text": text,
-                }
-            )
-        if not cleaned:
-            return []
-        if len(cleaned) == 1:
-            only = cleaned[0]
-            return [{"start": only["start"], "end": only["end"], "text": only["text"], "src_ids": [only["id"]]}]
-
-        llm_break_votes: Dict[int, List[bool]] = {seg["id"]: [] for seg in cleaned[:-1]}
-        groups = _group_segments_for_chunk_planning(cleaned)
-        for group in groups:
-            group_segs = [cleaned[idx] for idx in group]
-            if len(group_segs) <= 1:
-                continue
-            local_items = []
-            running = 0.0
-            for pos, seg in enumerate(group_segs):
-                gap_to_next = 0.0
-                if pos < len(group_segs) - 1:
-                    gap_to_next = max(0.0, group_segs[pos + 1]["start"] - seg["end"])
-                running += seg["dur"] + gap_to_next
-                local_items.append(
-                    {
-                        "id": int(seg["id"]),
-                        "text": seg["text"],
-                        "duration": round(seg["dur"], 3),
-                        "gap_to_next": round(gap_to_next, 3),
-                        "cumulative_seconds_if_joined": round(running, 3),
-                    }
-                )
-            try:
-                decisions = self.translator.plan_chunk_boundaries(
-                    local_items,
-                    source_lang=source_lang,
-                    left_context=[cleaned[max(0, group[0] - 1)]["text"]] if group[0] > 0 else [],
-                    right_context=[cleaned[min(len(cleaned) - 1, group[-1] + 1)]["text"]] if group[-1] + 1 < len(cleaned) else [],
-                    temperature=0.0,
-                )
-                for row in decisions:
-                    sid = int(row["id"])
-                    if sid in llm_break_votes:
-                        llm_break_votes[sid].append(bool(row.get("break_after", False)))
-            except Exception as e:
-                print(f"[!] Chunk planning window failed, using rule fallback for that window: {e}")
-
-        out: List[Dict[str, Any]] = []
-        current: List[Dict[str, Any]] = [cleaned[0]]
-        current_start = cleaned[0]["start"]
-        max_chunk_seconds = 6.8
-        soft_chunk_seconds = 5.6
-        max_chunk_segments = 4
-
-        for i in range(len(cleaned) - 1):
-            seg = cleaned[i]
-            nxt = cleaned[i + 1]
-            gap = max(0.0, nxt["start"] - seg["end"])
-            proposed_seconds = nxt["end"] - current_start
-            votes = llm_break_votes.get(seg["id"], [])
-            llm_break = votes.count(True) > votes.count(False) if votes else None
-            rule_break = _rule_break_between(seg, nxt, gap, proposed_seconds, len(current))
-
-            should_break = False
-            if gap >= 1.8:
-                should_break = True
-            elif proposed_seconds >= max_chunk_seconds or len(current) >= max_chunk_segments:
-                should_break = True
-            elif llm_break is not None:
-                should_break = llm_break
-                if proposed_seconds > soft_chunk_seconds and not _pair_requires_join(seg, nxt):
-                    should_break = True
-                if _pair_requires_join(seg, nxt) and proposed_seconds <= max_chunk_seconds + 0.6:
-                    should_break = False
-            else:
-                should_break = rule_break
-
-            if should_break:
-                out.append(_emit_chunk(current))
-                current = [nxt]
-                current_start = nxt["start"]
-            else:
-                current.append(nxt)
-
-        if current:
-            out.append(_emit_chunk(current))
-        print(f"[+] Semantic chunking: {len(out)} chunks from {len(cleaned)} segments")
-        return out
+        return [{"start": s.start, "end": s.end, "text": normalize_text(s.text)} for s in segments if normalize_text(s.text)]
 
     def translateSafe(
         self,
@@ -351,216 +407,68 @@ class Engine:
         self.releaseMemory()
         return self.translate(texts, target_lang, source_lang=source_lang, chunks=chunks)
 
-    def _clean_translation(self, text: str, fallback: str) -> str:
-        if text is None:
-            return fallback
-        out = str(text).strip()
-        out = re.sub(r"^```(?:text|json)?", "", out).strip()
-        out = re.sub(r"```$", "", out).strip()
-        out = re.sub(r"^(translation|translated text|target text)\s*:\s*", "", out, flags=re.I)
-        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        if len(lines) > 1:
-            usable = [ln for ln in lines if not re.match(r"^(source|duration|timing|note)\s*:", ln, flags=re.I)]
-            if usable:
-                out = " ".join(usable).strip()
-        out = out.strip().strip('"')
-        out = re.sub(r"\s+([,.!?;:，。！？；：])", r"\1", out)
-        out = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", out)
-        out = re.sub(r"(?<=[（《「『])\s+", "", out)
-        out = re.sub(r"\s+(?=[）》」』])", "", out)
-        return out or fallback.strip()
 
-    def estimate_speech_seconds(self, text: str) -> float:
-        text = (text or "").strip()
-        if not text:
-            return 0.0
-        cjk_chars = len(re.findall(r"[一-鿿]", text))
-        latin_words = len(re.findall(r"[A-Za-zÀ-ÿ0-9']+", text))
-        compact_len = len(re.sub(r"\s+", "", text))
-        punctuation_count = len(re.findall(r"[,.!?;:，。！？；：]", text))
-        if cjk_chars >= max(6, latin_words * 2):
-            estimated = cjk_chars / 4.8
-        else:
-            estimated = max(latin_words / 2.9, compact_len / 13.8)
-        estimated += punctuation_count * 0.08
-        return max(0.15, estimated)
-
-    def _timing_target(self, chunk: Optional[Dict]) -> float:
-        if not chunk:
-            return 3.0
-        return max(0.2, float(chunk.get("soft_target_dur", chunk.get("slot_dur", float(chunk.get("end", 0.0)) - float(chunk.get("start", 0.0))))))
-
-    def _looks_target_script(self, text: str, target_lang: str) -> bool:
-        text = (text or "").strip()
-        if not text:
-            return False
-        normalized_target = "zh-CN" if target_lang == "zh" else target_lang
-        if normalized_target in ("zh", "zh-CN"):
-            return _looks_chinese(text)
-        return True
-
-    def _timing_band(self, chunk: Optional[Dict]) -> Tuple[float, float, float]:
-        target_dur = self._timing_target(chunk)
-        slot_dur = max(0.2, float((chunk or {}).get("slot_dur", target_dur)))
-        low = max(min(target_dur * 0.86, target_dur - min(0.45, target_dur * 0.18)), slot_dur * 0.94)
-        high = max(target_dur * 1.04, target_dur + 0.06)
-        return low, target_dur, high
-
-    def _translation_fit_error(self, translated_text: str, chunk: Optional[Dict], target_lang: Optional[str] = None) -> float:
-        low, target_dur, high = self._timing_band(chunk)
-        est = self.estimate_speech_seconds(translated_text)
-        err = abs(est - target_dur) / max(target_dur, 0.1)
-        if est < low:
-            err += 0.65 + (low - est) / max(target_dur, 0.1) * 1.8
-        elif est > high:
-            err += (est - high) / max(target_dur, 0.1) * 1.1
-        if target_lang and translated_text and not self._looks_target_script(translated_text, target_lang):
-            err += 5.0
-        return err
+    def _build_llm_translate_prompt(self, text: str, idx: int, total: int, target_lang: str, chunk: Optional[Dict], prev_text: str = "", next_text: str = "") -> str:
+        lower, ideal, upper = _timing_band_for_chunk(chunk or {}, max_local_lag=0.0)
+        return (
+            f"Translate ONLY the CURRENT sentence into {target_lang}.\n"
+            "Return ONLY the translation of the current sentence, with no quotes and no notes.\n"
+            "The output must sound natural for spoken dubbing.\n"
+            "Do not omit key meaning, but do not over-explain.\n"
+            "Do not repeat content that belongs to the previous or next sentence.\n"
+            "Keep the current sentence boundary. Do not merge neighboring sentences.\n"
+            f"Chunk {idx + 1}/{total}. Aim for spoken length about {ideal:.2f}s; acceptable range {lower:.2f}s to {upper:.2f}s.\n"
+            f"Previous sentence (context only): {prev_text or '[none]'}\n"
+            f"Current sentence to translate: {text}\n"
+            f"Next sentence (context only): {next_text or '[none]'}"
+        )
 
     def _needs_timing_retry(self, translated_text: str, chunk: Optional[Dict]) -> bool:
         if not chunk:
             return False
-        low, _, high = self._timing_band(chunk)
-        est = self.estimate_speech_seconds(translated_text)
-        return est > high * 1.08 or est < low * 0.96
+        lower, ideal, upper = _timing_band_for_chunk(chunk, max_local_lag=0.0)
+        est = estimate_speech_seconds(translated_text)
+        return est < lower - 0.10 or est > upper + 0.06
 
-    def _chunk_payload(self, idx: int, text: str, chunk: Optional[Dict]) -> Dict[str, Any]:
-        chunk = chunk or {}
-        target_dur = self._timing_target(chunk)
-        slot_dur = max(0.2, float(chunk.get("slot_dur", float(chunk.get("end", 0.0)) - float(chunk.get("start", 0.0)) or target_dur)))
-        return {
-            "id": idx,
-            "text": text,
-            "slot_seconds": round(slot_dur, 3),
-            "target_seconds": round(target_dur, 3),
-            "prev_gap": round(float(chunk.get("prev_gap", 0.0)), 3),
-            "next_gap": round(float(chunk.get("next_gap", 0.0)), 3),
-            "style": _window_style_label(target_dur),
-        }
-
-    def _group_chunk_indices(self, chunks: List[Dict], ultra_break_gap: float = 3.2) -> List[List[int]]:
-        if not chunks:
-            return []
-        groups: List[List[int]] = [[0]]
-        for i in range(1, len(chunks)):
-            gap = max(0.0, float(chunks[i]["start"]) - float(chunks[i - 1]["end"]))
-            if gap >= ultra_break_gap:
-                groups.append([i])
-            else:
-                groups[-1].append(i)
-        return groups
-
-    def _window_slices(self, chunks: List[Dict], max_items: int = 3, ultra_break_gap: float = 3.2) -> Iterable[Tuple[List[int], List[str], List[str]]]:
-        for group in self._group_chunk_indices(chunks, ultra_break_gap=ultra_break_gap):
-            local_pos = 0
-            while local_pos < len(group):
-                indices = group[local_pos:local_pos + max_items]
-                left_context = [chunks[group[local_pos - 1]]["text"]] if local_pos > 0 else []
-                right_context = [chunks[group[local_pos + max_items]]["text"]] if local_pos + max_items < len(group) else []
-                yield indices, left_context, right_context
-                local_pos += max_items
-
-    def _maybe_detect_cross_contamination(self, idx: int, texts: List[str], translated: List[str]) -> bool:
-        if idx <= 0 or idx >= len(translated):
-            return False
-        prev = re.sub(r"\s+", "", translated[idx - 1] or "")
-        curr = re.sub(r"\s+", "", translated[idx] or "")
-        if not prev or not curr:
-            return False
-        prefix_len = _translation_common_prefix_chars(prev, curr)
-        sim = _text_similarity(prev, curr)
-        if curr == prev and len(curr) >= 6:
-            return True
-        if prefix_len >= 8 and len(curr) >= 10:
-            return True
-        if sim >= 0.84 and max(len(prev), len(curr)) >= 12:
-            return True
-        src_prev = re.sub(r"\s+", " ", (texts[idx - 1] or "").lower())
-        src_curr = re.sub(r"\s+", " ", (texts[idx] or "").lower())
-        if src_prev == src_curr:
-            return False
-        return False
-
-    def _review_local_window(self, indices: List[int], texts: List[str], chunks: List[Dict], translated: List[str], target_lang: str, source_lang: Optional[str]) -> None:
-        if self.translator_backend != "llm":
-            return
-        review_items = []
-        for idx in indices:
-            review_items.append(
-                {
-                    "id": idx,
-                    "source": texts[idx],
-                    "translation": translated[idx],
-                    "target_seconds": round(self._timing_target(chunks[idx]), 3),
-                }
-            )
-        try:
-            decisions = self.translator.validate_local_consistency(review_items, target_lang=target_lang, temperature=0.0)
-        except Exception:
-            return
-        for row in decisions:
-            idx = int(row.get("id", -1))
-            if idx not in indices or row.get("status") != "revise":
-                continue
-            current = translated[idx]
-            new_text = self.rewrite_dub_text_with_context(
-                chunk_index=idx,
-                chunks=chunks,
-                target_lang=target_lang,
-                source_lang=source_lang,
-                instruction=str(row.get("instruction") or row.get("reason") or "Improve local coherence and timing fit."),
-                current_translation=current,
-            )
-            new_text = self._clean_translation(new_text, current)
-            old_err = self._translation_fit_error(current, chunks[idx], target_lang=target_lang)
-            new_err = self._translation_fit_error(new_text, chunks[idx], target_lang=target_lang)
-            if new_text and new_err <= old_err + 0.12:
-                translated[idx] = new_text
-                print(f"[TRANS CONSISTENCY] idx={idx} revised locally: {current[:40]!r} -> {new_text[:40]!r}")
-
-    def rewrite_dub_text_with_context(
+    def _retry_translation_for_timing(
         self,
-        chunk_index: int,
-        chunks: List[Dict],
+        source_text: str,
+        current_translation: str,
         target_lang: str,
-        source_lang: Optional[str] = None,
-        instruction: str = "",
-        current_translation: Optional[str] = None,
+        chunk: Dict,
+        prev_translation: str = "",
+        next_translation: str = "",
+        observed_dur: Optional[float] = None,
+        mode: Optional[str] = None,
     ) -> str:
-        if self.translator_backend != "llm":
-            return _normalize_space(current_translation or chunks[chunk_index].get("trans_text", "") or chunks[chunk_index].get("text", ""))
-        chunk = chunks[chunk_index]
-        current_translation = current_translation or chunk.get("trans_text") or chunk.get("text", "")
-        context_before: List[str] = []
-        context_after: List[str] = []
-        if chunk_index > 0:
-            prev_chunk = chunks[chunk_index - 1]
-            prev_trans = prev_chunk.get("trans_text", "")
-            context_before.append(f"SRC: {prev_chunk.get('text', '')}")
-            if prev_trans:
-                context_before.append(f"TGT: {prev_trans}")
-        if chunk_index + 1 < len(chunks):
-            next_chunk = chunks[chunk_index + 1]
-            next_trans = next_chunk.get("trans_text", "")
-            context_after.append(f"SRC: {next_chunk.get('text', '')}")
-            if next_trans:
-                context_after.append(f"TGT: {next_trans}")
-        low_seconds, target_seconds, high_seconds = self._timing_band(chunk)
-        if instruction:
-            instruction = f"{instruction} Aim near {target_seconds:.2f}s; avoid going below about {low_seconds:.2f}s or above about {high_seconds:.2f}s unless absolutely necessary."
+        lower, ideal, upper = _timing_band_for_chunk(chunk, max_local_lag=0.0)
+        current_est = observed_dur if observed_dur and observed_dur > 0 else estimate_speech_seconds(current_translation)
+        if mode == 'shorter' or current_est > upper:
+            instruction = "Make it shorter and tighter, but still natural and complete."
+        elif mode == 'longer' or current_est < lower:
+            instruction = "Make it a bit fuller so it does not end too early, but keep the same meaning and stay natural."
         else:
-            instruction = f"Keep the line complete, natural, and timing-friendly for dubbing. Aim near {target_seconds:.2f}s; avoid going below about {low_seconds:.2f}s or above about {high_seconds:.2f}s unless absolutely necessary."
-        return self.translator.rewrite_dub_line(
-            source_text=chunk.get("text", ""),
-            current_translation=current_translation,
-            target_lang=target_lang,
-            source_lang=source_lang,
-            context_before=context_before,
-            context_after=context_after,
-            target_seconds=target_seconds,
-            instruction=instruction,
-            temperature=0.15,
+            instruction = "Adjust the length slightly so it fits the target timing while staying natural."
+        prompt = (
+            f"Rewrite ONLY the CURRENT translated sentence in {target_lang} for dubbing timing.\n"
+            "Return ONLY the revised sentence.\n"
+            "Do not translate neighboring sentences.\n"
+            "Do not repeat meaning that belongs to the previous or next sentence.\n"
+            f"Previous translated sentence (context only): {prev_translation or '[none]'}\n"
+            f"Current source sentence: {source_text}\n"
+            f"Current translation: {current_translation}\n"
+            f"Next translated sentence (context only): {next_translation or '[none]'}\n"
+            f"Target spoken length: ideally {ideal:.2f}s, acceptable {lower:.2f}s to {upper:.2f}s.\n"
+            f"Current observed/estimated length: {current_est:.2f}s.\n"
+            f"{instruction}"
+        )
+        return clean_translation_text(
+            self.translator.complete_text(
+                prompt,
+                system_prompt="You revise one subtitle sentence only for natural dubbing timing.",
+                temperature=0.12,
+            ),
+            current_translation,
         )
 
     def translate(
@@ -575,255 +483,246 @@ class Engine:
         normalized_target = "zh-CN" if target_lang == "zh" else target_lang
         print(f"[*] Translating {len(texts)} segments to '{normalized_target}'...")
 
-        if self.translator_backend == "llm" and chunks:
-            results = [""] * len(texts)
-            for indices, left_context, right_context in self._window_slices(chunks, max_items=3):
-                items = [self._chunk_payload(idx, texts[idx], chunks[idx]) for idx in indices]
+        if self.translator_backend == "llm":
+            results: List[str] = []
+            total = len(texts)
+            for i, text in enumerate(texts):
                 try:
-                    translated_batch = self.translator.translate_window(
-                        items=items,
-                        target_lang=normalized_target,
-                        source_lang=source_lang,
-                        left_context=left_context,
-                        right_context=right_context,
-                        temperature=0.15,
+                    chunk = chunks[i] if chunks and i < len(chunks) else None
+                    prev_src = texts[i - 1] if i > 0 else ""
+                    next_src = texts[i + 1] if i + 1 < total else ""
+                    prompt = self._build_llm_translate_prompt(text, i, total, normalized_target, chunk, prev_src, next_src)
+                    translated = clean_translation_text(
+                        self.translator.complete_text(
+                            prompt,
+                            system_prompt="You are a precise subtitle translator. Output only the translation of the current sentence.",
+                            temperature=0.15,
+                        ),
+                        text,
                     )
+                    if i > 0 and _overlap_ratio(translated, results[-1]) > 0.88 and _overlap_ratio(text, texts[i - 1]) < 0.70:
+                        translated = clean_translation_text(
+                            self.translator.complete_text(
+                                prompt + f"\nWarning: your previous output overlapped too much with the previous translated sentence: {results[-1]}",
+                                system_prompt="You are a precise subtitle translator. Never repeat the previous sentence.",
+                                temperature=0.08,
+                            ),
+                            translated,
+                        )
+                    if normalized_target in ("zh", "zh-CN") and translated and not _looks_chinese(translated):
+                        raise TranslationError(f"Expected Chinese for zh, got: {translated}")
+                    if chunk:
+                        chunk["trans_est_dur"] = estimate_speech_seconds(translated)
+                    if chunk and self._needs_timing_retry(translated, chunk):
+                        retried = self._retry_translation_for_timing(
+                            text,
+                            translated,
+                            normalized_target,
+                            chunk,
+                            results[-1] if results else "",
+                            texts[i + 1] if i + 1 < total else "",
+                        )
+                        old_err = _timing_error_seconds(chunk, translated, max_local_lag=0.0)
+                        new_err = _timing_error_seconds(chunk, retried, max_local_lag=0.0)
+                        if retried and new_err + 0.03 < old_err and (not results or _overlap_ratio(retried, results[-1]) < 0.88):
+                            translated = retried
+                    print(f"[TRANS DEBUG] target={normalized_target} | orig={text[:60]!r} | out={translated[:60]!r}")
+                    results.append(translated)
+                    time.sleep(random.uniform(0.04, 0.12))
                 except Exception as e:
-                    print(f"[!] translate_window failed for indices {indices}, falling back to per-item translation: {e}")
-                    translated_batch = self.translator.translate_batch(
-                        [texts[idx] for idx in indices],
-                        target_lang=normalized_target,
-                        source_lang=source_lang,
-                        temperature=0.15,
-                    )
-                for idx, out_text in zip(indices, translated_batch):
-                    cleaned = self._clean_translation(out_text, texts[idx])
-                    results[idx] = cleaned
-                    print(f"[TRANS DEBUG] target={normalized_target} | idx={idx} | orig={texts[idx][:60]!r} | out={cleaned[:60]!r}")
-
-            # targeted repair for obvious cross-chunk contamination or timing mismatch
-            for i in range(len(results)):
-                current = results[i]
-                if not current:
-                    results[i] = texts[i]
-                    continue
-                need_rewrite = self._maybe_detect_cross_contamination(i, texts, results) or self._needs_timing_retry(current, chunks[i])
-                if not need_rewrite:
-                    continue
-                if self._maybe_detect_cross_contamination(i, texts, results):
-                    instruction = "The line seems polluted by a neighboring line. Translate strictly from this source line only, while keeping local continuity."
-                else:
-                    instruction = "Keep the sentence complete, but make it shorter or fuller so it better fits the target timing."
-                new_text = self.rewrite_dub_text_with_context(
-                    chunk_index=i,
-                    chunks=chunks,
-                    target_lang=normalized_target,
-                    source_lang=source_lang,
-                    instruction=instruction,
-                    current_translation=current,
-                )
-                new_text = self._clean_translation(new_text, current)
-                old_err = self._translation_fit_error(current, chunks[i], target_lang=normalized_target)
-                new_err = self._translation_fit_error(new_text, chunks[i], target_lang=normalized_target)
-                temp_results = list(results)
-                temp_results[i] = new_text
-                contamination_fixed = self._maybe_detect_cross_contamination(i, texts, results) and not self._maybe_detect_cross_contamination(i, texts, temp_results)
-                if new_text and (new_err + 0.05 < old_err or contamination_fixed):
-                    if new_text != current:
-                        print(f"[TRANS RETRY] idx={i} -> {new_text[:60]!r}")
-                    results[i] = new_text
-                chunks[i]["trans_est_dur"] = self.estimate_speech_seconds(results[i])
-
-            for indices, _, _ in self._window_slices(chunks, max_items=3):
-                self._review_local_window(indices, texts, chunks, results, normalized_target, source_lang)
+                    _handleError(e, "translation")
+                    raise TranslationError(f"Translation failed: {e}") from e
             return results
 
-        if self.translator_backend == "llm":
-            translated_batch = self.translator.translate_batch(texts, target_lang=normalized_target, source_lang=source_lang, temperature=0.15)
-            return [self._clean_translation(out_text, texts[i]) for i, out_text in enumerate(translated_batch)]
-
-        results: List[str] = []
+        results = []
         for text in texts:
             try:
                 if not text.strip():
                     results.append("")
                     continue
                 translated = self.translator.translate(text, target=normalized_target)
-                translated = self._clean_translation(translated, text)
+                translated = clean_translation_text(translated, text)
                 print(f"[TRANS DEBUG] target={normalized_target} | orig={text[:60]!r} | out={translated[:60]!r}")
                 if translated.startswith(("Error:", "Parse Error:")):
                     raise TranslationError(f"Translator returned error text: {translated}")
                 if normalized_target in ("zh", "zh-CN") and translated.strip() and not _looks_chinese(translated):
                     raise TranslationError(f"Expected Chinese for zh, got: {translated}")
                 results.append(translated)
-                time.sleep(random.uniform(0.1, 0.35))
+                time.sleep(random.uniform(0.1, 0.25))
             except Exception as e:
                 _handleError(e, "translation")
                 raise TranslationError(f"Translation failed: {e}") from e
         return results
 
     def calcRate(self, text: str, target_dur: float, original_text: str = "") -> str:
-        text = (text or "").strip()
+        text = normalize_text(text)
         if not text or target_dur <= 0:
             return "+0%"
-        estimated = self.estimate_speech_seconds(text)
+        estimated = estimate_speech_seconds(text)
         ratio = estimated / max(target_dur, 0.1)
-        if ratio <= 1.06:
-            return "+0%"
-        if ratio <= 1.15:
-            speed_percent = int(round((ratio - 1.0) * 38))
-        elif ratio <= 1.28:
-            speed_percent = int(round((ratio - 1.0) * 33))
+        if 0.93 <= ratio <= 1.05:
+            speed_percent = 0
+        elif ratio < 0.93:
+            speed_percent = -int(round(min((1.0 - ratio) * 32, 12)))
+        elif ratio <= 1.18:
+            speed_percent = int(round((ratio - 1.0) * 42))
+        elif ratio <= 1.35:
+            speed_percent = int(round((ratio - 1.0) * 35))
         else:
-            speed_percent = int(round((ratio - 1.0) * 28))
+            speed_percent = int(round((ratio - 1.0) * 29))
         if original_text:
             orig_words = max(1, len(re.findall(r"\S+", original_text)))
             trans_words = max(1, len(re.findall(r"\S+", text)))
-            if trans_words > orig_words * 1.35:
-                speed_percent = min(speed_percent + 2, 18)
-        speed_percent = max(0, min(speed_percent, 18))
+            if trans_words > orig_words * 1.45:
+                speed_percent = min(speed_percent + 2, 24)
+        speed_percent = max(-12, min(speed_percent, 24))
         return f"{speed_percent:+d}%"
 
-    async def synthesize(
-        self,
-        text: str,
-        target_lang: str,
-        out_path: Path,
-        gender: str = "female",
-        rate: str = "+0%",
-    ) -> None:
-        if not text.strip():
+    async def synthesize(self, text: str, target_lang: str, out_path: Path, gender: str = "female", rate: str = "+0%") -> None:
+        text = normalize_text(text)
+        if not text:
             raise ValueError("Text empty")
+        out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        voice_pool = self.config_manager.getVoicePool(target_lang, gender) or [DEFAULT_VOICE]
-        last_error: Optional[Exception] = None
-        max_attempts = max(3, min(5, len(voice_pool) + 2))
-        for attempt in range(max_attempts):
-            voice = voice_pool[attempt % len(voice_pool)]
-            try:
-                communicate = edge_tts.Communicate(text, voice=voice, rate=rate)
-                await communicate.save(str(out_path))
-                if not out_path.exists() or out_path.stat().st_size < 1024:
-                    raise RuntimeError("TTS file invalid")
-                return
-            except Exception as e:
-                last_error = e
-                if out_path.exists():
-                    out_path.unlink(missing_ok=True)
-                if attempt + 1 < max_attempts and _is_retryable_tts_error(e):
-                    wait_s = min(2.2, 0.5 * (2 ** attempt) + random.uniform(0.0, 0.25))
-                    print(f"[TTS RETRY] attempt {attempt + 1}/{max_attempts} failed for voice={voice}: {e}")
-                    await asyncio.sleep(wait_s)
-                    continue
-                break
-        _handleError(last_error, "TTS synthesis")
-        raise TTSError(f"TTS failed: {last_error}") from last_error
-
-
-def _group_segments_for_chunk_planning(segments: List[Dict], hard_gap: float = 2.4, max_items: int = 8, max_seconds: float = 16.0) -> List[List[int]]:
-    groups: List[List[int]] = []
-    current: List[int] = []
-    group_start: Optional[float] = None
-    for idx, seg in enumerate(segments):
-        if not current:
-            current = [idx]
-            group_start = seg["start"]
-            continue
-        prev = segments[idx - 1]
-        gap = max(0.0, seg["start"] - prev["end"])
-        span = seg["end"] - (group_start if group_start is not None else seg["start"])
-        if gap >= hard_gap or len(current) >= max_items or span >= max_seconds:
-            groups.append(current)
-            current = [idx]
-            group_start = seg["start"]
-        else:
-            current.append(idx)
-    if current:
-        groups.append(current)
-    return groups
-
-
-def _pair_requires_join(prev_seg: Dict, next_seg: Dict) -> bool:
-    if _looks_incomplete_tail(prev_seg["text"]):
-        return True
-    if _starts_with_connector(next_seg["text"]):
-        return True
-    if prev_seg["dur"] < 0.85:
-        return True
-    return False
-
-
-def _rule_break_between(prev_seg: Dict, next_seg: Dict, gap: float, proposed_seconds: float, current_len: int) -> bool:
-    if gap >= 1.2:
-        return True
-    if proposed_seconds >= 6.2:
-        return True
-    if current_len >= 4:
-        return True
-    if _pair_requires_join(prev_seg, next_seg):
-        return False
-    if _ends_with_sentence_punct(prev_seg["text"]) and gap >= 0.18:
-        return True
-    if gap >= 0.55 and prev_seg["dur"] >= 1.0:
-        return True
-    return False
-
-
-def _emit_chunk(segments: List[Dict[str, Any]]) -> Dict[str, Any]:
-    text = _normalize_space(" ".join(seg["text"] for seg in segments))
-    return {
-        "start": float(segments[0]["start"]),
-        "end": float(segments[-1]["end"]),
-        "text": text,
-        "src_ids": [int(seg["id"]) for seg in segments],
-    }
-
+        fallback_voices = {
+            "zh": {"female": "zh-CN-XiaoxiaoNeural", "male": "zh-CN-YunxiNeural"},
+            "zh-cn": {"female": "zh-CN-XiaoxiaoNeural", "male": "zh-CN-YunxiNeural"},
+            "en": {"female": "en-US-AriaNeural", "male": "en-US-GuyNeural"},
+            "en-us": {"female": "en-US-AriaNeural", "male": "en-US-GuyNeural"},
+            "ja": {"female": "ja-JP-NanamiNeural", "male": "ja-JP-KeitaNeural"},
+            "ja-jp": {"female": "ja-JP-NanamiNeural", "male": "ja-JP-KeitaNeural"},
+            "ko": {"female": "ko-KR-SunHiNeural", "male": "ko-KR-InJoonNeural"},
+            "ko-kr": {"female": "ko-KR-SunHiNeural", "male": "ko-KR-InJoonNeural"},
+            "es": {"female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural"},
+            "es-es": {"female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural"},
+            "de": {"female": "de-DE-KatjaNeural", "male": "de-DE-ConradNeural"},
+            "de-de": {"female": "de-DE-KatjaNeural", "male": "de-DE-ConradNeural"},
+            "fr": {"female": "fr-FR-DeniseNeural", "male": "fr-FR-HenriNeural"},
+            "fr-fr": {"female": "fr-FR-DeniseNeural", "male": "fr-FR-HenriNeural"},
+        }
+        lang_key = str(target_lang or "").strip().lower()
+        short_key = lang_key.split("-")[0] if lang_key else ""
+        try:
+            voice_pool = self.config_manager.getVoicePool(target_lang, gender)
+            voice = None
+            if voice_pool:
+                voice = voice_pool[0]
+            if not voice or voice == DEFAULT_VOICE:
+                voice = fallback_voices.get(lang_key, {}).get(gender) or fallback_voices.get(short_key, {}).get(gender) or DEFAULT_VOICE
+            communicate = edge_tts.Communicate(text, voice=voice, rate=rate)
+            await communicate.save(str(out_path))
+            if not out_path.exists() or out_path.stat().st_size < 1024:
+                raise RuntimeError("TTS file invalid")
+        except Exception as e:
+            if out_path.exists():
+                out_path.unlink(missing_ok=True)
+            _handleError(e, "TTS synthesis")
+            raise TTSError(f"TTS failed: {e}") from e
 
 def smartChunk(segments: List[Dict]) -> List[Dict]:
-    n = len(segments)
-    if n == 0:
+    if not segments:
         return []
-    cleaned = []
-    for i, seg in enumerate(segments):
-        text = _normalize_space(seg.get("text", ""))
-        if not text:
-            continue
-        cleaned.append({"id": i, "start": float(seg["start"]), "end": float(seg["end"]), "text": text, "dur": max(0.01, float(seg["end"]) - float(seg["start"]))})
-    if not cleaned:
-        return []
-    if len(cleaned) == 1:
-        only = cleaned[0]
-        return [{"start": only["start"], "end": only["end"], "text": only["text"], "src_ids": [only["id"]]}]
-
-    durations = [s["dur"] for s in cleaned]
-    gaps = [max(0.0, cleaned[i]["start"] - cleaned[i - 1]["end"]) for i in range(1, len(cleaned))]
-    avg_gap = sum(gaps) / len(gaps) if gaps else 0.35
-    max_dur = max(4.2, min(7.0, float(np.percentile(durations, 90)) * 2.6 if len(cleaned) > 5 else 5.8))
-    gap_threshold = max(0.55, avg_gap * 1.8)
-
-    out: List[Dict[str, Any]] = []
-    current: List[Dict[str, Any]] = [cleaned[0]]
-    for i in range(1, len(cleaned)):
-        prev = cleaned[i - 1]
-        curr = cleaned[i]
-        gap = max(0.0, curr["start"] - prev["end"])
-        proposed_seconds = curr["end"] - current[0]["start"]
+    out: List[Dict] = []
+    current = [segments[0]]
+    for seg in segments[1:]:
+        prev = current[-1]
+        gap = max(0.0, float(seg["start"]) - float(prev["end"]))
+        cand_text = _join_segment_texts(current + [seg])
+        cand_dur = max(0.01, float(seg["end"]) - float(current[0]["start"]))
+        prev_text = normalize_text(prev.get("text", ""))
+        next_text = normalize_text(seg.get("text", ""))
         should_break = False
-        if gap >= max(1.4, gap_threshold):
+        if gap > 0.8:
             should_break = True
-        elif proposed_seconds >= max_dur:
+        elif cand_dur > 9.5:
             should_break = True
-        elif _rule_break_between(prev, curr, gap, proposed_seconds, len(current)):
+        elif cand_dur > 6.5 and (_ends_sentence(prev_text) or _ends_soft_break(prev_text)):
             should_break = True
+        if should_break and _should_stitch_chunk_boundary(prev_text, next_text) and cand_dur <= 12.0 and gap <= 0.42:
+            should_break = False
         if should_break:
-            out.append(_emit_chunk(current))
-            current = [curr]
+            out.append({"start": float(current[0]["start"]), "end": float(current[-1]["end"]), "text": _join_segment_texts(current)})
+            current = [seg]
         else:
-            current.append(curr)
+            current.append(seg)
     if current:
-        out.append(_emit_chunk(current))
-    print(f"[+] Rule chunking: {len(out)} chunks (max={max_dur:.1f}s, gap_thr={gap_threshold:.2f}s)")
-    return out
+        out.append({"start": float(current[0]["start"]), "end": float(current[-1]["end"]), "text": _join_segment_texts(current)})
+    return stitch_bad_chunk_boundaries(out)
+
+
+
+def _parse_llm_json_array(text: str) -> Optional[list]:
+    text = (text or "").strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    text2 = re.sub(r"^```(?:json)?\s*", "", text)
+    text2 = re.sub(r"\s*```$", "", text2).strip()
+    try:
+        return json.loads(text2)
+    except Exception:
+        return None
+
+
+
+
+def llm_sentence_chunk(raw_segments: List[Dict], llm: Optional[LLMTranslator], max_batch: int = 24) -> List[Dict]:
+    if not raw_segments:
+        return []
+    if llm is None:
+        return smartChunk(raw_segments)
+
+    groups: List[List[Dict]] = []
+    pending: List[Dict] = []
+    for seg in raw_segments:
+        pending.append(seg)
+        if len(pending) >= max_batch or (_ends_sentence(seg.get("text", "")) and len(pending) >= 8):
+            groups.append(pending)
+            pending = []
+    if pending:
+        groups.append(pending)
+
+    merged_chunks: List[Dict] = []
+    for batch in groups:
+        payload = [{"id": i, "start": float(s["start"]), "end": float(s["end"]), "text": normalize_text(s.get("text", ""))} for i, s in enumerate(batch)]
+        prompt = (
+            "Group the ASR fragments into complete sentence chunks.\n"
+            "Rules:\n"
+            "1. Keep original order.\n"
+            "2. Each output chunk should be one complete sentence when possible.\n"
+            "3. Use contiguous ids only.\n"
+            "4. Do not skip or duplicate ids.\n"
+            "5. Strongly avoid splitting one obvious sentence into two chunks.\n"
+            'Return ONLY a JSON array like [[0,1,2],[3,4],[5]].\n'
+            f"Input fragments: {json.dumps(payload, ensure_ascii=False)}"
+        )
+        try:
+            raw = llm.complete_text(prompt, system_prompt="You merge ASR fragments into sentence chunks.", temperature=0.08)
+            arr = _parse_llm_json_array(raw)
+            if not isinstance(arr, list):
+                raise ValueError("chunk response is not list")
+            covered: List[int] = []
+            local_chunks: List[Dict] = []
+            for item in arr:
+                if not isinstance(item, list) or not item:
+                    raise ValueError("invalid chunk item")
+                idxs = [int(x) for x in item]
+                if idxs != list(range(idxs[0], idxs[-1] + 1)):
+                    raise ValueError("ids not contiguous")
+                covered.extend(idxs)
+                segs = [batch[j] for j in idxs]
+                local_chunks.append({
+                    "start": float(segs[0]["start"]),
+                    "end": float(segs[-1]["end"]),
+                    "text": _join_segment_texts(segs),
+                })
+            if covered != list(range(len(batch))):
+                raise ValueError("ids not covering full batch exactly once")
+            merged_chunks.extend(local_chunks)
+        except Exception:
+            merged_chunks.extend(smartChunk(batch))
+    return stitch_bad_chunk_boundaries(merged_chunks)
 
 
 def enrich_chunks_with_timing_context(chunks: List[Dict], keep_short_gap: float = 0.06) -> List[Dict]:
@@ -831,39 +730,305 @@ def enrich_chunks_with_timing_context(chunks: List[Dict], keep_short_gap: float 
     for i, chunk in enumerate(enriched):
         prev_gap = 0.0 if i == 0 else max(0.0, float(chunk["start"]) - float(enriched[i - 1]["end"]))
         next_gap = 0.0 if i == len(enriched) - 1 else max(0.0, float(enriched[i + 1]["start"]) - float(chunk["end"]))
+        slot_dur = max(0.01, float(chunk["end"]) - float(chunk["start"]))
         chunk["prev_gap"] = prev_gap
         chunk["next_gap"] = next_gap
-        chunk["slot_dur"] = max(0.01, float(chunk["end"]) - float(chunk["start"]))
-        chunk["prev_share"] = max(0.0, prev_gap - keep_short_gap) * 0.5
-        chunk["next_share"] = max(0.0, next_gap - keep_short_gap) * 0.5
-        chunk["soft_target_dur"] = chunk["slot_dur"] + chunk["prev_share"] + chunk["next_share"]
+        chunk["slot_dur"] = slot_dur
+        chunk["prev_share"] = max(0.0, prev_gap - keep_short_gap) * 0.25
+        chunk["next_share"] = max(0.0, next_gap - keep_short_gap) * 0.45
+        chunk["soft_target_dur"] = slot_dur + chunk["prev_share"] + chunk["next_share"]
+        lower, ideal, upper = _timing_band_for_chunk(chunk, max_local_lag=0.0)
+        chunk["timing_lower"] = lower
+        chunk["timing_ideal"] = ideal
+        chunk["timing_upper"] = upper
     return enriched
 
 
-def build_timing_windows(chunks: List[Dict], ultra_break_gap: float = 3.2) -> List[List[Dict]]:
+def _strict_sync_target_dur(chunk: Dict, max_local_lag: float = 0.0) -> float:
+    slot_dur = max(0.20, float(chunk.get("slot_dur", float(chunk.get("end", 0.0)) - float(chunk.get("start", 0.0)))))
+    prev_share = max(0.0, float(chunk.get("prev_share", 0.0)))
+    next_share = max(0.0, float(chunk.get("next_share", 0.0)))
+    extra = min(max_local_lag, prev_share + next_share)
+    return max(slot_dur, min(slot_dur + extra, slot_dur + max_local_lag))
+
+
+def _timing_band_for_chunk(chunk: Dict, max_local_lag: float = 0.0) -> tuple[float, float, float]:
+    slot_dur = max(0.20, float(chunk.get("slot_dur", float(chunk.get("end", 0.0)) - float(chunk.get("start", 0.0)))))
+    strict = _strict_sync_target_dur(chunk, max_local_lag=max_local_lag)
+    soft = max(slot_dur, float(chunk.get("soft_target_dur", strict)))
+    ideal = min(strict, max(slot_dur * TIMING_FILL_LOWER, min(soft, slot_dur * TIMING_FILL_IDEAL + 0.20)))
+    lower = max(0.18, min(ideal, slot_dur * TIMING_FILL_LOWER))
+    upper = max(lower + 0.04, min(strict, slot_dur * TIMING_FILL_UPPER))
+    if ideal < lower:
+        ideal = lower
+    if ideal > upper:
+        ideal = upper
+    return lower, ideal, upper
+
+
+def _timing_error_seconds(chunk: Dict, text: str, max_local_lag: float = 0.0) -> float:
+    lower, ideal, upper = _timing_band_for_chunk(chunk, max_local_lag=max_local_lag)
+    est = estimate_speech_seconds(text)
+    if est < lower:
+        return (lower - est) * 1.55 + abs(ideal - est)
+    if est > upper:
+        return (est - upper) * 2.1 + abs(ideal - est)
+    return abs(est - ideal)
+
+
+def _looks_dangling_translation(text: str) -> bool:
+    t = normalize_text(text)
+    if not t:
+        return False
+    if re.search(r"[的地得而并及或与和]$", t):
+        return True
+    if re.search(r"约[^，。！？!?]*的人$", t):
+        return True
+    if re.search(r"根据.*显示[，,]?$", t):
+        return True
+    if re.search(r"[\(（]$", t):
+        return True
+    return False
+
+
+def retime_translations_to_source_window(
+    chunks: List[Dict],
+    translated_texts: List[str],
+    llm: Optional[LLMTranslator],
+    target_lang: str,
+    max_local_lag: float = 0.0,
+) -> List[str]:
+    if llm is None or not translated_texts or not chunks:
+        return translated_texts
+    refined = list(translated_texts)
+    total = min(len(chunks), len(refined))
+    for i in range(total):
+        chunk = chunks[i]
+        source = normalize_text(chunk.get("text", ""))
+        current = clean_translation_text(refined[i], source)
+        if not current or not source:
+            continue
+        lower, ideal, upper = _timing_band_for_chunk(chunk, max_local_lag=max_local_lag)
+        current_est = estimate_speech_seconds(current)
+        current_err = _timing_error_seconds(chunk, current, max_local_lag=max_local_lag)
+        if lower - 0.06 <= current_est <= upper + 0.04:
+            continue
+        if current_est > upper:
+            instruction = "Make it shorter and tighter, while keeping the same meaning and staying natural for dubbing."
+        else:
+            instruction = "Make it a bit fuller so it does not finish too early, while keeping the same meaning and staying natural for dubbing."
+        prev_trans = clean_translation_text(refined[i - 1], "") if i > 0 else ""
+        next_trans = clean_translation_text(refined[i + 1], "") if i + 1 < total else ""
+        prompt = (
+            f"Rewrite ONLY the CURRENT translated sentence in {target_lang} for dubbing timing.\n"
+            "Return ONLY the revised sentence.\n"
+            "Keep the same meaning. Do not merge with neighbors. Do not repeat previous or next sentence.\n"
+            f"Target spoken length: ideally {ideal:.2f}s, acceptable {lower:.2f}s to {upper:.2f}s.\n"
+            f"Previous translated sentence (context only): {prev_trans or '[none]'}\n"
+            f"Current source sentence: {source}\n"
+            f"Current translation: {current}\n"
+            f"Next translated sentence (context only): {next_trans or '[none]'}\n"
+            f"{instruction}"
+        )
+        try:
+            candidate = clean_translation_text(
+                llm.complete_text(
+                    prompt,
+                    system_prompt="You rewrite one subtitle sentence only for dubbing timing.",
+                    temperature=0.12,
+                ),
+                current,
+            )
+            if not candidate:
+                continue
+            if i > 0 and _overlap_ratio(candidate, refined[i - 1]) > 0.88 and _overlap_ratio(source, chunks[i - 1].get("text", "")) < 0.72:
+                continue
+            if i + 1 < total and _overlap_ratio(candidate, refined[i + 1]) > 0.88 and _overlap_ratio(source, chunks[i + 1].get("text", "")) < 0.72:
+                continue
+            cand_err = _timing_error_seconds(chunk, candidate, max_local_lag=max_local_lag)
+            if cand_err + 0.04 < current_err:
+                refined[i] = candidate
+        except Exception:
+            continue
+    return refined
+
+
+def apply_local_drift_correction(
+    chunks: List[Dict],
+    video_duration: Optional[float] = None,
+    max_local_lag: float = 0.0,
+    min_gap: float = 0.03,
+    hard_max_speed: float = 1.22,
+    tail_margin: float = 0.03,
+) -> List[Dict]:
     if not chunks:
         return []
-    ordered = sorted([dict(ch) for ch in chunks], key=lambda x: x["start"])
-    windows: List[List[Dict]] = [[ordered[0]]]
-    for chunk in ordered[1:]:
-        prev = windows[-1][-1]
-        gap = max(0.0, float(chunk["start"]) - float(prev["end"]))
-        if gap >= ultra_break_gap:
-            windows.append([chunk])
-        else:
-            windows[-1].append(chunk)
-    return windows
+    corrected: List[Dict] = []
+    prev_end: Optional[float] = None
+    ordered = sorted([dict(ch) for ch in chunks], key=lambda x: float(x.get("start", 0.0)))
+    for chunk in ordered:
+        item = dict(chunk)
+        orig_start = float(item.get("start", 0.0))
+        orig_end = float(item.get("end", orig_start))
+        current_speed = float(item.get("dub_speed", 1.0))
+        raw_dur = max(0.01, float(item.get("raw_dur", item.get("processed_audio_dur", orig_end - orig_start))))
+        actual_dur = max(0.01, float(item.get("processed_audio_dur", 0.0) or raw_dur / max(current_speed, 1e-6)))
+        start_time = orig_start if prev_end is None else max(orig_start, prev_end + min_gap)
+        latest_end = orig_end + max_local_lag
+        if video_duration is not None:
+            latest_end = min(latest_end, max(0.0, float(video_duration) - tail_margin))
+        allowed_dur = max(0.18, latest_end - start_time)
+        if actual_dur > allowed_dur + 0.02:
+            needed_speed = min(hard_max_speed, max(current_speed, raw_dur / max(allowed_dur, 0.10) * 1.01))
+            if needed_speed > current_speed + 0.003:
+                item["dub_speed"] = needed_speed
+                item["needs_reprocess"] = True
+                actual_dur = raw_dur / max(needed_speed, 1e-6)
+                item["processed_audio_dur"] = actual_dur
+        item["dub_start"] = start_time
+        item["dub_end"] = start_time + actual_dur
+        item["local_start_error"] = max(0.0, item["dub_start"] - orig_start)
+        item["local_end_error"] = max(0.0, item["dub_end"] - orig_end)
+        corrected.append(item)
+        prev_end = item["dub_end"]
+    return corrected
+
+def llm_pair_refine_neighbors(
+    chunks: List[Dict],
+    translated_texts: List[str],
+    llm: Optional[LLMTranslator],
+    target_lang: str,
+    max_local_lag: float = 0.0,
+) -> List[str]:
+    if llm is None or len(translated_texts) < 2 or not chunks:
+        return translated_texts
+    refined = list(translated_texts)
+    total = min(len(chunks), len(refined))
+    for i in range(total - 1):
+        src1 = normalize_text(chunks[i].get("text", ""))
+        src2 = normalize_text(chunks[i + 1].get("text", ""))
+        cur1 = clean_translation_text(refined[i], src1)
+        cur2 = clean_translation_text(refined[i + 1], src2)
+        if not src1 or not src2 or not cur1 or not cur2:
+            continue
+        trigger = False
+        if not _ends_sentence(src1):
+            trigger = True
+        if _overlap_ratio(cur1, cur2) > 0.32:
+            trigger = True
+        if _looks_dangling_translation(cur1):
+            trigger = True
+        if not trigger:
+            continue
+        low1, ideal1, up1 = _timing_band_for_chunk(chunks[i], max_local_lag=max_local_lag)
+        low2, ideal2, up2 = _timing_band_for_chunk(chunks[i + 1], max_local_lag=max_local_lag)
+        prompt = (
+            f"Revise the CURRENT PAIR of subtitle translations in {target_lang}.\n"
+            'Return ONLY a JSON array with exactly two strings, like ["line1", "line2"].\n'
+            "Goals:\n"
+            "1. Remove duplicated meaning between the two lines.\n"
+            "2. Make the transition natural and coherent.\n"
+            "3. Keep the same two-line boundary; do not merge into one line and do not add a third line.\n"
+            "4. If the source sentence was split across the boundary, let line 1 be a natural lead-in and line 2 carry the rest, without repeating quantity or subject twice.\n"
+            f"Line1 target spoken length: ideally {ideal1:.2f}s, acceptable {low1:.2f}s to {up1:.2f}s.\n"
+            f"Line2 target spoken length: ideally {ideal2:.2f}s, acceptable {low2:.2f}s to {up2:.2f}s.\n"
+            f"Source line1: {src1}\n"
+            f"Source line2: {src2}\n"
+            f"Current translation line1: {cur1}\n"
+            f"Current translation line2: {cur2}"
+        )
+        try:
+            raw = llm.complete_text(
+                prompt,
+                system_prompt="You revise exactly two neighboring subtitle lines and return JSON only.",
+                temperature=0.08,
+            )
+            arr = _parse_llm_json_array(raw)
+            if not isinstance(arr, list) or len(arr) != 2:
+                continue
+            cand1 = clean_translation_text(arr[0], cur1)
+            cand2 = clean_translation_text(arr[1], cur2)
+            if not cand1 or not cand2:
+                continue
+            before = _timing_error_seconds(chunks[i], cur1, max_local_lag=max_local_lag) + _timing_error_seconds(chunks[i + 1], cur2, max_local_lag=max_local_lag) + _overlap_ratio(cur1, cur2) * 1.2 + (0.35 if _looks_dangling_translation(cur1) else 0.0)
+            after = _timing_error_seconds(chunks[i], cand1, max_local_lag=max_local_lag) + _timing_error_seconds(chunks[i + 1], cand2, max_local_lag=max_local_lag) + _overlap_ratio(cand1, cand2) * 1.2 + (0.35 if _looks_dangling_translation(cand1) else 0.0)
+            if after + 0.05 < before:
+                refined[i] = cand1
+                refined[i + 1] = cand2
+        except Exception:
+            continue
+    return refined
+
+
+def llm_context_refine_translations(
+    chunks: List[Dict],
+    translated_texts: List[str],
+    llm: Optional[LLMTranslator],
+    target_lang: str,
+    source_lang: Optional[str] = None,
+    max_local_lag: float = 0.0,
+) -> List[str]:
+    if llm is None or not translated_texts:
+        return translated_texts
+    refined = list(translated_texts)
+    total = min(len(chunks), len(refined))
+    for i in range(total):
+        source = normalize_text(chunks[i].get("text", ""))
+        current = clean_translation_text(refined[i], source)
+        prev_src = normalize_text(chunks[i - 1].get("text", "")) if i > 0 else ""
+        next_src = normalize_text(chunks[i + 1].get("text", "")) if i + 1 < total else ""
+        prev_trans = clean_translation_text(refined[i - 1], "") if i > 0 else ""
+        next_trans = clean_translation_text(refined[i + 1], "") if i + 1 < total else ""
+        lower, ideal, upper = _timing_band_for_chunk(chunks[i], max_local_lag=max_local_lag)
+        prompt = (
+            f"Revise ONLY the CURRENT translation in {target_lang}.\n"
+            "Return ONLY the revised translation of the current sentence.\n"
+            "Keep the same sentence boundary. Do not merge or split sentences.\n"
+            "Remove duplicated meaning with the previous or next sentence when the source sentences are different.\n"
+            "Make the transition with adjacent sentences smoother and more coherent.\n"
+            "Do not make the sentence too short or too long for dubbing.\n"
+            f"Target spoken length: ideally {ideal:.2f}s, acceptable {lower:.2f}s to {upper:.2f}s.\n"
+            f"Previous source: {prev_src or '[none]'}\n"
+            f"Current source: {source}\n"
+            f"Next source: {next_src or '[none]'}\n"
+            f"Previous translation: {prev_trans or '[none]'}\n"
+            f"Current translation: {current}\n"
+            f"Next translation: {next_trans or '[none]'}"
+        )
+        try:
+            candidate = clean_translation_text(
+                llm.complete_text(
+                    prompt,
+                    system_prompt="You revise one subtitle sentence only.",
+                    temperature=0.08,
+                ),
+                current,
+            )
+            if not candidate:
+                continue
+            if i > 0 and _overlap_ratio(candidate, refined[i - 1]) > 0.88 and _overlap_ratio(source, prev_src) < 0.72:
+                continue
+            if i + 1 < total and _overlap_ratio(candidate, refined[i + 1]) > 0.88 and _overlap_ratio(source, next_src) < 0.72:
+                continue
+            old_score = _timing_error_seconds(chunks[i], current, max_local_lag=max_local_lag) + (0.30 if _looks_dangling_translation(current) else 0.0)
+            new_score = _timing_error_seconds(chunks[i], candidate, max_local_lag=max_local_lag) + (0.30 if _looks_dangling_translation(candidate) else 0.0)
+            if new_score <= old_score + 0.02:
+                refined[i] = candidate
+        except Exception:
+            continue
+    return refined
 
 
 def plan_sync_first_dub_timing(
     chunks: List[Dict],
     video_duration: Optional[float] = None,
-    max_shift: float = 1.0,
+    max_shift: float = 0.0,
     min_gap: float = 0.03,
-    preferred_max_speed: float = 1.08,
-    hard_max_speed: float = 1.16,
+    preferred_max_speed: float = 1.10,
+    hard_max_speed: float = 1.22,
     keep_short_gap: float = 0.06,
     tail_margin: float = 0.03,
+    preferred_min_speed: float = 0.92,
 ) -> List[Dict]:
     if not chunks:
         return []
@@ -871,113 +1036,363 @@ def plan_sync_first_dub_timing(
     ordered = sorted(planned, key=lambda x: float(x["start"]))
     out: List[Dict] = []
     prev_end: Optional[float] = None
-
-    for i, chunk in enumerate(ordered):
+    for chunk in ordered:
         orig_start = float(chunk["start"])
         orig_end = float(chunk["end"])
-        slot_dur = max(0.01, orig_end - orig_start)
-        raw_dur = max(0.01, float(chunk.get("raw_dur", slot_dur)))
+        raw_dur = max(0.01, float(chunk.get("raw_dur", max(0.01, orig_end - orig_start))))
+        lower, ideal, upper = _timing_band_for_chunk(chunk, max_local_lag=max_shift)
+        ideal_speed = raw_dur / max(ideal, 0.10)
+        speed = min(hard_max_speed, max(preferred_min_speed, ideal_speed))
+        if speed > 1.0 and speed <= preferred_max_speed:
+            speed = min(speed, preferred_max_speed)
+        actual_dur = raw_dur / max(speed, 1e-6)
 
-        prev_gap = 0.0 if i == 0 else max(0.0, orig_start - float(ordered[i - 1]["end"]))
-        next_gap = 0.0 if i == len(ordered) - 1 else max(0.0, float(ordered[i + 1]["start"]) - orig_end)
-        prev_share = max(0.0, prev_gap - keep_short_gap) * 0.5
-        next_share = max(0.0, next_gap - keep_short_gap) * 0.5
-        if i == len(ordered) - 1 and video_duration and video_duration > orig_end:
-            tail_share = max(0.0, (video_duration - tail_margin) - orig_end)
-            next_share = max(next_share, min(max_shift, tail_share))
+        earliest_start = orig_start if prev_end is None else max(orig_start, prev_end + min_gap)
+        latest_end = orig_end + max_shift
+        if video_duration is not None:
+            latest_end = min(latest_end, max(0.0, float(video_duration) - tail_margin))
+        latest_start = max(earliest_start, latest_end - actual_dur)
 
-        earliest_start = max(0.0, orig_start - min(max_shift, prev_share))
-        if prev_end is not None:
-            earliest_start = max(earliest_start, prev_end + min_gap)
+        if actual_dur > latest_end - earliest_start + 0.01:
+            allowed = max(0.12, latest_end - earliest_start)
+            speed = min(hard_max_speed, max(speed, raw_dur / allowed * 1.01))
+            actual_dur = raw_dur / max(speed, 1e-6)
+            latest_start = max(earliest_start, latest_end - actual_dur)
 
-        latest_end = orig_end + min(max_shift, next_share)
-        if i == len(ordered) - 1 and video_duration:
-            latest_end = min(latest_end, max(earliest_start + 0.05, video_duration - tail_margin))
-
-        preferred_budget = max(0.05, latest_end - earliest_start)
-        needed_speed = raw_dur / preferred_budget
-        if needed_speed <= 1.0:
-            speed = 1.0
-        elif needed_speed <= preferred_max_speed:
-            speed = needed_speed
+        if actual_dur >= ideal - 0.04:
+            start_time = earliest_start
         else:
-            speed = min(hard_max_speed, needed_speed)
-
-        scaled_dur = raw_dur / max(speed, 1e-6)
-        latest_start_that_fits = latest_end - scaled_dur
-        anchor_start = orig_start if prev_end is None else max(orig_start, prev_end + min_gap)
-
-        if latest_start_that_fits >= anchor_start:
-            start_time = anchor_start
-        else:
-            start_time = max(earliest_start, latest_start_that_fits)
-            if prev_end is not None:
-                start_time = max(start_time, prev_end + min_gap)
-
-        end_time = start_time + scaled_dur
+            desired_end = min(latest_end, orig_start + ideal)
+            start_time = min(latest_start, max(earliest_start, desired_end - actual_dur))
         item = dict(chunk)
-        item["prev_share"] = prev_share
-        item["next_share"] = next_share
         item["dub_speed"] = speed
         item["dub_start"] = start_time
-        item["dub_end"] = end_time
+        item["dub_end"] = start_time + actual_dur
         out.append(item)
-        prev_end = end_time
-
+        prev_end = item["dub_end"]
     return out
 
 
 def finalize_dub_timing_from_audio(
     chunks: List[Dict],
     video_duration: Optional[float] = None,
-    max_shift: float = 1.0,
     min_gap: float = 0.03,
-    keep_short_gap: float = 0.06,
     tail_margin: float = 0.03,
+    max_local_lag: float = 0.0,
 ) -> List[Dict]:
     if not chunks:
         return []
-    ordered = enrich_chunks_with_timing_context(chunks, keep_short_gap=keep_short_gap)
-    ordered = sorted(ordered, key=lambda x: float(x.get("start", 0.0)))
     fixed: List[Dict] = []
     prev_end: Optional[float] = None
-
-    for i, chunk in enumerate(ordered):
-        orig_start = float(chunk["start"])
-        orig_end = float(chunk["end"])
-        actual_dur = float(chunk.get("processed_audio_dur", 0.0) or chunk.get("raw_dur", orig_end - orig_start))
-        actual_dur = max(0.01, actual_dur)
-
-        prev_gap = 0.0 if i == 0 else max(0.0, orig_start - float(ordered[i - 1]["end"]))
-        next_gap = 0.0 if i == len(ordered) - 1 else max(0.0, float(ordered[i + 1]["start"]) - orig_end)
-        prev_share = max(0.0, prev_gap - keep_short_gap) * 0.5
-        next_share = max(0.0, next_gap - keep_short_gap) * 0.5
-        if i == len(ordered) - 1 and video_duration and video_duration > orig_end:
-            next_share = max(next_share, min(max_shift, max(0.0, (video_duration - tail_margin) - orig_end)))
-
-        earliest_start = max(0.0, orig_start - min(max_shift, prev_share))
-        if prev_end is not None:
-            earliest_start = max(earliest_start, prev_end + min_gap)
-
-        latest_end = orig_end + min(max_shift, next_share)
-        if i == len(ordered) - 1 and video_duration:
-            latest_end = min(latest_end, max(earliest_start + 0.05, video_duration - tail_margin))
-
-        latest_start_that_fits = latest_end - actual_dur
-        anchor_start = orig_start if prev_end is None else max(orig_start, prev_end + min_gap)
-
-        if latest_start_that_fits >= anchor_start:
-            start_time = anchor_start
-        else:
-            start_time = max(earliest_start, latest_start_that_fits)
+    ordered = sorted([dict(ch) for ch in chunks], key=lambda x: float(x.get("dub_start", x.get("start", 0.0))))
+    for chunk in ordered:
+        orig_start = float(chunk.get("start", 0.0))
+        orig_end = float(chunk.get("end", orig_start))
+        actual_dur = max(0.01, float(chunk.get("processed_audio_dur", 0.0) or float(chunk.get("dub_end", orig_end)) - float(chunk.get("dub_start", orig_start))))
+        start_time = orig_start if prev_end is None else max(orig_start, prev_end + min_gap)
+        latest_end = orig_end + max_local_lag
+        if video_duration is not None:
+            latest_end = min(latest_end, max(0.0, float(video_duration) - tail_margin))
+        if start_time + actual_dur > latest_end:
+            start_time = max(orig_start, latest_end - actual_dur)
             if prev_end is not None:
                 start_time = max(start_time, prev_end + min_gap)
-
         item = dict(chunk)
-        item["prev_share"] = prev_share
-        item["next_share"] = next_share
         item["dub_start"] = start_time
         item["dub_end"] = start_time + actual_dur
+        item["local_start_error"] = max(0.0, item["dub_start"] - orig_start)
+        item["local_end_error"] = max(0.0, item["dub_end"] - orig_end)
         fixed.append(item)
         prev_end = item["dub_end"]
     return fixed
+
+def _cleanup_spaces_around_punct(text: str) -> str:
+    text = normalize_text(text)
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r"([([{])\s+", r"\1", text)
+    text = re.sub(r"\s+([)\]}])", r"\1", text)
+    return normalize_text(text)
+
+
+def _is_punct_only(text: str) -> bool:
+    compact = normalize_text(text).replace(" ", "")
+    punct_chars = set(".,!?;:，。！？；：、…()[]{}<>\"'“”‘’-—")
+    return bool(compact) and all(ch in punct_chars for ch in compact)
+
+
+def _count_meaningful_cjk(text: str) -> int:
+    return len(re.findall(r"[一-鿿]", normalize_text(text)))
+
+
+def _count_meaningful_english_words(text: str) -> int:
+    return len(re.findall(r"[A-Za-zÀ-ÿ0-9']+", normalize_text(text)))
+
+
+def _merge_tail_page_if_tiny(pages: List[str], language: str = "zh") -> List[str]:
+    pages = [normalize_text(p) for p in (pages or [""])]
+    if len(pages) < 2:
+        return pages or [""]
+    last = normalize_text(pages[-1])
+    if not last:
+        return pages[:-1] or [""]
+    if _is_punct_only(last):
+        tiny = True
+    elif language == "zh":
+        tiny = _count_meaningful_cjk(last) <= 1
+    else:
+        tiny = _count_meaningful_english_words(last) <= 1
+    if not tiny:
+        return pages
+    prev = normalize_text(pages[-2])
+    merged = normalize_text(f"{prev}{last}") if language == "zh" or _is_punct_only(last) else _cleanup_spaces_around_punct(f"{prev} {last}")
+    return pages[:-2] + [merged]
+
+
+def _split_english_words(text: str, max_chars: int = 42, max_words: int = 10) -> List[str]:
+    text = _cleanup_spaces_around_punct(text)
+    if not text:
+        return [""]
+    preferred_units = re.split(r'(?<=[,.;:!?])\s+', text)
+    preferred_units = [u.strip() for u in preferred_units if u.strip()]
+    if not preferred_units:
+        preferred_units = [text]
+    pages: List[str] = []
+    cur = ""
+    for unit in preferred_units:
+        candidate = _cleanup_spaces_around_punct(f"{cur} {unit}" if cur else unit)
+        # Prefer flipping at punctuation BEFORE hard limit is hit.
+        if cur and (len(candidate) > max_chars or _count_meaningful_english_words(candidate) > max_words):
+            pages.append(cur)
+            cur = unit
+        else:
+            cur = candidate
+        # fallback for very long single unit with no punctuation
+        while len(cur) > max_chars or _count_meaningful_english_words(cur) > max_words:
+            words = cur.split()
+            head = []
+            for w in words:
+                probe = _cleanup_spaces_around_punct(" ".join(head + [w]))
+                if head and (len(probe) > max_chars or len(head) >= max_words):
+                    break
+                head.append(w)
+            if not head:
+                break
+            head_text = _cleanup_spaces_around_punct(" ".join(head))
+            if len(head_text) < len(cur):
+                pages.append(head_text)
+                cur = _cleanup_spaces_around_punct(cur[len(head_text):].strip())
+            else:
+                break
+    if cur:
+        pages.append(cur)
+    pages = _rebalance_english_pages(pages or [text], max_chars=max_chars, max_words=max_words)
+    return _merge_tail_page_if_tiny(pages, language="en")
+
+
+def _split_cjk_text(text: str, max_chars: int = 18) -> List[str]:
+    text = normalize_text(text)
+    if not text:
+        return [""]
+    units: List[str] = []
+    buf = ""
+    for ch in text:
+        buf += ch
+        if ch in "，。！？；：、,.!?;:":
+            piece = buf.strip()
+            if piece:
+                units.append(piece)
+            buf = ""
+    if buf.strip():
+        units.append(buf.strip())
+    pages: List[str] = []
+    cur = ""
+    for unit in units or [text]:
+        candidate = normalize_text(f"{cur}{unit}")
+        # Prefer flipping at punctuation BEFORE hard limit is hit.
+        if cur and len(candidate) > max_chars:
+            pages.append(cur)
+            cur = unit
+        else:
+            cur = candidate
+        while len(cur) > max_chars + 4:
+            pages.append(cur[:max_chars].strip())
+            cur = cur[max_chars:].strip()
+    if cur:
+        pages.append(cur)
+    pages = _rebalance_cjk_pages(pages or [text], max_chars=max_chars)
+    return _merge_tail_page_if_tiny(pages, language="zh")
+
+
+def _take_cjk_lead_token(text: str) -> tuple[str, str]:
+    text = normalize_text(text)
+    if not text:
+        return '', ''
+    m = re.match(r"^([A-Za-z0-9]+(?:[%/.-][A-Za-z0-9]+)*[位年月日秒分%]?)(.*)$", text)
+    if m:
+        return normalize_text(m.group(1)), normalize_text(m.group(2))
+    if len(text) >= 2 and re.match(r"^[一-鿿]{1,2}[位年天秒分次级类项种]", text):
+        return normalize_text(text[:3]), normalize_text(text[3:])
+    return text[:1], normalize_text(text[1:])
+
+
+def _rebalance_english_pages(pages: List[str], max_chars: int, max_words: int) -> List[str]:
+    pages = [normalize_text(p) for p in pages if normalize_text(p)] or ['']
+    hard_chars = max_chars + 12
+    hard_words = max_words + 3
+    for i in range(len(pages) - 1):
+        left = normalize_text(pages[i])
+        right = normalize_text(pages[i + 1])
+        if not left or not right:
+            continue
+        moved = False
+        while right and (_ends_with_english_dangling_word(left) or re.search(r"\b\d+$", left)):
+            words = right.split()
+            if not words:
+                break
+            probe = _cleanup_spaces_around_punct(f"{left} {words[0]}")
+            if len(probe) > hard_chars or _count_meaningful_english_words(probe) > hard_words:
+                break
+            left = probe
+            right = _cleanup_spaces_around_punct(' '.join(words[1:]))
+            moved = True
+            if words[0].lower() not in _EN_DANGLING_END_WORDS and not re.search(r"\b\d+$", left):
+                break
+        while right and re.search(r"\b\d+$", left):
+            words = right.split()
+            if not words or words[0].lower() not in _EN_FOLLOW_UNIT_WORDS:
+                break
+            probe = _cleanup_spaces_around_punct(f"{left} {words[0]}")
+            if len(probe) > hard_chars or _count_meaningful_english_words(probe) > hard_words:
+                break
+            left = probe
+            right = _cleanup_spaces_around_punct(' '.join(words[1:]))
+            moved = True
+        if moved:
+            pages[i] = left
+            pages[i + 1] = right or pages[i + 1]
+    return [p for p in pages if normalize_text(p)] or ['']
+
+
+def _rebalance_cjk_pages(pages: List[str], max_chars: int) -> List[str]:
+    pages = [normalize_text(p) for p in pages if normalize_text(p)] or ['']
+    hard_chars = max_chars + 4
+    for i in range(len(pages) - 1):
+        left = normalize_text(pages[i])
+        right = normalize_text(pages[i + 1])
+        if not left or not right:
+            continue
+        moved = False
+        while right and (_ends_with_dangling_cjk_char(left) or re.search(r"[A-Za-z0-9]$", left)):
+            token, remainder = _take_cjk_lead_token(right)
+            if not token:
+                break
+            probe = normalize_text(f"{left}{token}")
+            if len(probe) > hard_chars:
+                break
+            left = probe
+            right = remainder
+            moved = True
+            if not _ends_with_dangling_cjk_char(left) and not re.search(r"[A-Za-z0-9]$", left):
+                break
+        if moved:
+            pages[i] = left
+            pages[i + 1] = right or pages[i + 1]
+    return [p for p in pages if normalize_text(p)] or ['']
+
+
+def _page_weights(pages: List[str], language: str) -> List[float]:
+    weights: List[float] = []
+    for page in pages:
+        page = normalize_text(page)
+        if not page:
+            weights.append(0.25)
+            continue
+        if language == "zh":
+            weights.append(max(0.18, estimate_speech_seconds(page)))
+        else:
+            words = _count_meaningful_english_words(page)
+            chars = len(page)
+            punct = len(re.findall(r"[,.!?;:]", page))
+            weights.append(max(0.18, words * 0.34 + chars * 0.012 + punct * 0.05))
+    return weights or [1.0]
+
+
+def _allocate_page_windows(pages: List[str], start: float, end: float, language: str) -> List[tuple[float, float]]:
+    pages = pages or [""]
+    start = float(start)
+    end = float(end)
+    total = max(0.08, end - start)
+    if len(pages) == 1:
+        return [(start, end)]
+    weights = _page_weights(pages, language)
+    total_w = sum(weights) or 1.0
+    windows: List[tuple[float, float]] = []
+    cursor = start
+    for i, w in enumerate(weights):
+        seg_len = total * w / total_w
+        seg_end = end if i == len(weights) - 1 else min(end, cursor + seg_len)
+        windows.append((cursor, seg_end))
+        cursor = seg_end
+    return windows
+
+
+def _active_page_index(windows: List[tuple[float, float]], t: float) -> int:
+    if not windows:
+        return 0
+    for i, (a, b) in enumerate(windows):
+        if a - 1e-6 <= t < b - 1e-6:
+            return i
+    return len(windows) - 1
+
+
+def _collapse_identical_display_segments(segments: List[Dict]) -> List[Dict]:
+    if not segments:
+        return []
+    collapsed: List[Dict] = [dict(segments[0])]
+    for seg in segments[1:]:
+        last = collapsed[-1]
+        same_text = normalize_text(last.get("display_trans_text", "")) == normalize_text(seg.get("display_trans_text", ""))
+        same_src = normalize_text(last.get("display_source_text", "")) == normalize_text(seg.get("display_source_text", ""))
+        contiguous = abs(float(seg.get("display_start", 0.0)) - float(last.get("display_end", 0.0))) <= 1e-3
+        if same_text and same_src and contiguous:
+            last["display_end"] = float(seg.get("display_end", last.get("display_end", 0.0)))
+        else:
+            collapsed.append(dict(seg))
+    return collapsed
+
+
+def build_display_segments(chunks: List[Dict]) -> List[Dict]:
+    display_segments: List[Dict] = []
+    zh_max_chars = int(globals().get("CHINESE_DISPLAY_MAX_CHARS", 18) or 18)
+    en_max_chars = int(globals().get("ENGLISH_DISPLAY_MAX_CHARS", 42) or 42)
+    en_max_words = int(globals().get("ENGLISH_DISPLAY_MAX_WORDS", 10) or 10)
+    for chunk in chunks:
+        trans = normalize_text(chunk.get("subtitle_trans_text") or chunk.get("trans_text", ""))
+        src = _cleanup_spaces_around_punct(chunk.get("punctuated_text") or chunk.get("text", ""))
+        start = float(chunk.get("dub_start", chunk.get("start", 0.0)))
+        end = float(chunk.get("dub_end", chunk.get("end", start)))
+        if end <= start:
+            end = start + 0.08
+        trans_pages = _split_cjk_text(trans, max_chars=zh_max_chars)
+        src_pages = _split_english_words(src, max_chars=en_max_chars, max_words=en_max_words)
+        zh_windows = _allocate_page_windows(trans_pages, start, end, language="zh")
+        en_windows = _allocate_page_windows(src_pages, start, end, language="en")
+        boundaries = {start, end}
+        for _, b in zh_windows[:-1]:
+            boundaries.add(b)
+        for _, b in en_windows[:-1]:
+            boundaries.add(b)
+        sorted_bounds = sorted(x for x in boundaries if start <= x <= end)
+        for left, right in zip(sorted_bounds, sorted_bounds[1:]):
+            if right - left <= 1e-4:
+                continue
+            mid = (left + right) / 2.0
+            zh_idx = _active_page_index(zh_windows, mid)
+            en_idx = _active_page_index(en_windows, mid)
+            seg = dict(chunk)
+            seg["display_start"] = left
+            seg["display_end"] = right
+            seg["display_trans_text"] = trans_pages[zh_idx] if zh_idx < len(trans_pages) else (trans_pages[-1] if trans_pages else "")
+            seg["display_source_text"] = src_pages[en_idx] if en_idx < len(src_pages) else (src_pages[-1] if src_pages else "")
+            display_segments.append(seg)
+    return _collapse_identical_display_segments(display_segments)

@@ -1,86 +1,98 @@
 # LLM-Enhanced YouTube Auto Dub
 
-An enhanced automatic video dubbing pipeline built on top of the open-source [youtube-auto-dub](https://github.com/mangodxd/youtube-auto-dub) project. This repository focuses on improving **translation quality**, **semantic chunking**, **timing planning**, and **audio-video synchronization**, especially for language pairs with substantial differences in information density such as **English → Chinese**.
+An enhanced automatic video dubbing pipeline built on top of the open-source [youtube-auto-dub](https://github.com/mangodxd/youtube-auto-dub) project. This fork focuses on improving **semantic chunking**, **context-aware translation**, **subtitle rendering**, **timing planning**, and **audio-video synchronization**, with special attention to challenging language pairs such as **English → Chinese**.
 
 ## Overview
 
-Automatic dubbing is not only a speech recognition and text-to-speech problem. In practice, the final quality strongly depends on whether the system can:
+End-to-end dubbing quality depends on much more than ASR and TTS. In practice, the final result is strongly affected by whether the pipeline can:
 
-- split subtitles into semantically coherent units,
+- segment subtitles at semantically appropriate boundaries,
 - preserve context across neighboring sentences,
-- choose translations that fit time constraints,
-- and generate speech that sounds natural while remaining synchronized with the original video.
+- avoid over-compressed or under-compressed translations,
+- render subtitles page by page in a readable way,
+- and keep synthesized speech aligned with the original video rhythm.
 
-The original `youtube-auto-dub` pipeline provides a strong end-to-end baseline for downloading, transcribing, translating, synthesizing, and rendering dubbed videos. This project extends that baseline by replacing parts of the rule-driven pipeline with **LLM-assisted semantic processing and timing-aware rewriting**, moving the system from:
+This project upgrades the original workflow from:
 
 > **smart chunk + Google translation**
 
 to:
 
-> **LLM chunk + LLM translation**
+> **LLM chunk + LLM translation + timing-aware sync planning**
 
-## What This Project Improves
+The result is a more robust engineering fork aimed at producing more natural Chinese dubbing, better bilingual subtitles, and more stable synchronization in real videos.
 
-Compared with the upstream implementation, this repository introduces a more robust dubbing pipeline with the following goals:
+## Why LLM-Based Chunking Is Needed
 
-1. **Better translation naturalness**  
-   Reduce literal, sentence-by-sentence machine translation artifacts by using contextual translation over local windows instead of isolated chunk-level translation.
+For professionally edited news clips or highly structured educational videos, pauses often align well with sentence boundaries, so time-based chunking may already work reasonably well.
 
-2. **More stable speech rhythm**  
-   Avoid the "fast-slow-fast" speaking pattern caused by excessive per-chunk compression.
+However, many real-world videos are more conversational. In those cases:
 
-3. **Improved synchronization**  
-   Better match dubbed speech to the original subtitle timing while still allowing each sentence to be completed naturally.
+- a pause may only indicate hesitation within the same sentence,
+- continuous speech may actually contain multiple independent sentences,
+- and naive time-based splitting can cut a complete idea into two unnatural pieces.
 
-4. **Higher pipeline robustness**  
-   Address practical failure cases such as translation failure, incorrect Chinese routing, and unstable TTS generation behavior.
+Because of this, this project uses **LLM-assisted semantic chunking** to determine chunk boundaries based on meaning rather than pause duration alone.
 
-## Key Enhancements
+## Main Improvements Over the Upstream Project
 
-### 1. LLM-based semantic chunking
-Instead of relying only on rule-based smart chunking, this project uses LLM-assisted segmentation to preserve semantic integrity across subtitle boundaries. This helps reduce unnatural sentence breaks and improves downstream translation and speech generation quality.
+### 1. True semantic chunking
+Instead of relying only on rule-based pause heuristics, this fork performs LLM-assisted segmentation so that complete sentences or meaning units are more likely to stay together.
 
-### 2. Window-level contextual translation
-Rather than translating each chunk independently, the system performs **joint translation over local context windows**, which improves discourse consistency, reduces mistranslations caused by missing context, and mitigates the "machine-translated" tone often seen in isolated sentence translation.
+### 2. Contextual translation over local windows
+The pipeline no longer treats every chunk as an isolated sentence. It performs translation with local context, which improves continuity, reduces literal machine-translation style, and makes neighboring lines read more naturally together.
 
-### 3. Timing-aware rewriting
-The translation stage is no longer optimized only for semantic adequacy. It also considers **target duration**, enabling the system to produce text that is easier to read aloud within the available time budget.
+### 3. Better subtitle pagination
+This fork improves subtitle page splitting so that:
 
-### 4. Local consistency checking and retry logic
-The pipeline includes more robust failure handling, including:
+- a single page is less likely to become too long,
+- one sentence is less likely to be cut into two awkward subtitle pages,
+- and pagination is more likely to happen at natural semantic breakpoints.
 
-- translation retry on failed or suspicious outputs,
-- local consistency checks across neighboring segments,
-- and more stable TTS generation strategies.
+### 4. Bilingual subtitle support
+The pipeline supports **Chinese + English bilingual subtitles**, making the output more suitable for learning-oriented or reposted educational content.
 
-These additions improve end-to-end reliability in long-form dubbing tasks.
+### 5. Improved synchronization
+This project addresses both major sync failure modes:
 
-### 5. Intelligent duration borrowing and boundary rhythm correction
-To better align dubbed speech with the source video, this project introduces timing strategies such as:
+- translations that are too long, causing subtitle and dubbing lag,
+- translations that are too short, creating excessive gaps.
 
-- **intelligent duration borrowing** from adjacent regions,
-- **boundary rhythm correction**,
-- and **candidate selection closer to the target duration**.
+To mitigate this, the system improves timing-aware rewriting, candidate selection, and final dub timing planning so that speech remains natural while still fitting the available window more closely.
 
-The objective is not rigid timestamp matching at all costs, but rather a better balance between **semantic completeness**, **natural speaking rhythm**, and **audio-video synchronization**.
+### 6. More stable speech rhythm
+One issue in automatic dubbing is over-optimizing each chunk to fit time, which can create unstable rhythm such as “too compressed here, too slow there.” This fork weakens excessive compression behavior and prefers **normal translation + normal reading** whenever possible.
 
-### 6. Practical bug fixes
-This project also fixes several issues observed in the original workflow, including:
+### 7. Robustness against bad translation outputs
+This fork adds stronger safeguards around the translation stage, especially for English-to-Chinese dubbing:
 
-- translation failures in long pipelines,
-- incorrect Chinese language routing,
-- excessive compression caused by chunk-wise duration fitting,
-- and synchronization degradation caused by unnatural subtitle segmentation.
+- reduce the chance of untranslated English being sent directly to TTS,
+- avoid large English fragments leaking into supposedly Chinese output,
+- strip meta-style prefixes such as `Current translation:` or `当前译文修订：` before subtitle/TTS generation,
+- and add retry / cleaning logic when translation output looks suspicious.
 
-## Resulting Effect
+### 8. Practical bug fixes
+This fork also fixes several workflow-level problems encountered during real usage, including:
 
-Overall, these modifications substantially improve the dubbed output in three aspects:
+- the multi-part video download issue (avoiding incorrect handling of videos with the same main ID but different part indices),
+- unstable translation behavior in long pipelines,
+- Chinese routing / validation problems,
+- and several subtitle display edge cases.
 
-- **Naturalness**: translations sound less literal and more context-aware;
-- **Stability**: speech tempo varies less across neighboring chunks;
-- **Synchronization**: the final dubbed track better fits the original timing without cutting sentences unnaturally.
+## Concrete Changes in This Fork
 
-This is particularly useful when dubbing English educational or storytelling videos into Chinese, where differences in wording density and sentence structure often make naive one-to-one timing alignment unstable.
+Compared with the upstream baseline, the following user-visible improvements have been implemented:
+
+- fixed the issue where multi-part videos could be downloaded incorrectly,
+- implemented bilingual Chinese-English subtitles,
+- fixed overly long single-page subtitles,
+- reduced the chance that one complete sentence is split into two chunks,
+- improved page breaks so each subtitle page is shown at more natural semantic boundaries,
+- implemented genuinely semantic chunking instead of purely time-based splitting,
+- improved subtitle page-turn logic,
+- improved audio-video synchronization for both overlong and overshort translations,
+- reduced over-compression in timing-aware translation,
+- and improved robustness against untranslated English or prompt-meta text leaking into the final subtitles and dubbing.
 
 ## Pipeline
 
@@ -91,31 +103,31 @@ YouTube URL
   → Download
   → ASR (Whisper)
   → LLM-based semantic chunking
-  → Window-level LLM translation
-  → Timing-aware text rewriting
+  → Window-level contextual translation
+  → Translation cleaning and validation
   → TTS synthesis
   → Flexible dub timing plan
   → Audio stitching and rendering
-  → Final dubbed video
+  → Final dubbed video with subtitles
 ```
 
-## Upstream Project
+## Upstream Project and Attribution
 
-This repository is built upon the open-source project:
+This repository is built on top of the open-source project:
 
 - **youtube-auto-dub**: https://github.com/mangodxd/youtube-auto-dub
 
-If your repository reuses substantial source code from the upstream project, you should retain the original license notice and attribution required by that project.
+If you redistribute this fork, you should retain the original license notice and any attribution required by the upstream project.
 
-## Example Videos Used
+## Example Videos Used During Testing
 
 The following videos were used during testing / demonstration:
 
 1. **How to think in English, Improve your English**  
    https://www.youtube.com/watch?v=DlJ8yUKLk_k
 
-2. **The Secret to Telling a Great Story — in Less Than 60 Seconds | Jenny Hoyos | TED**  
-   https://www.youtube.com/watch?v=ZmNpeXTj2c4
+2. **What Do We Do About the Homeless? | 5 Minute Video**  
+   https://www.youtube.com/watch?v=8md0LSsVsR4
 
 ## Quick Start
 
@@ -124,7 +136,7 @@ The following videos were used during testing / demonstration:
 - Python 3.8+
 - FFmpeg available in `PATH`
 - Python dependencies installed from `requirements.txt`
-- Access to the configured translation / LLM backend used in your local setup
+- A working ASR / translation / TTS backend in your local environment
 
 ### Installation
 
@@ -134,7 +146,7 @@ cd <your-repo-folder>
 pip install -r requirements.txt
 ```
 
-## Run the Main Pipeline
+### Run the Main Pipeline
 
 Example command:
 
@@ -142,44 +154,40 @@ Example command:
 python main.py "https://www.youtube.com/watch?v=DlJ8yUKLk_k" --lang zh --source_lang en --translator llm --llm_model deepseek-v3 --gender female
 ```
 
-### Parameter notes
+### Typical Use Case
 
-- `--lang zh`: target language is Chinese
-- `--source_lang en`: source language is English
-- `--translator llm`: use the LLM-based translation path
-- `--llm_model deepseek-v3`: choose `deepseek-v3` as the LLM backend
-- `--gender female`: use a female TTS voice
+This fork is particularly suitable for:
 
-## Repository Focus
+- English educational videos dubbed into Chinese,
+- learning-oriented bilingual subtitle videos,
+- more conversational videos where time-based chunking fails,
+- and cases where naturalness and sync matter more than rigid one-to-one sentence alignment.
 
-This repository mainly focuses on the **core automatic dubbing path**, especially:
+## Repository Positioning
+
+This repository should be viewed as an **enhanced research / engineering fork** of the original project rather than a completely independent system built from scratch. Its core focus is the automatic dubbing path itself:
 
 - semantic chunking,
 - contextual translation,
+- subtitle pagination,
 - timing planning,
 - and final sync quality.
 
-It is therefore best viewed as an **enhanced research/engineering fork** of the original project rather than a completely independent system built from scratch.
+## Suggested Resume / Project Description
 
-## Suggested Academic / Resume Description
+If you want a concise project description for a resume, portfolio, or project page, you can use the following wording:
 
-If you need a concise and academically safer description for a resume, report, or project page, you can use the following wording:
+> Built on top of the open-source `youtube-auto-dub` project, this work reconstructs the automatic dubbing pipeline by upgrading rule-based chunking and sentence-wise translation into LLM-driven semantic chunking and contextual translation. It further improves bilingual subtitle rendering, timing-aware sync planning, output cleaning, and robustness against untranslated or meta-style translation leakage, leading to more natural dubbing and better audio-video synchronization for English-to-Chinese videos.
 
-> Built on top of the open-source `youtube-auto-dub` project, this work reconstructs the core automatic dubbing pipeline by upgrading rule-based smart chunking and sentence-wise machine translation to LLM-driven semantic chunking and window-level contextual translation. It further introduces timing-aware rewriting, local consistency checking, retry mechanisms, intelligent duration borrowing, and rhythm correction to improve translation naturalness, speech-rate stability, and audio-video synchronization while preserving sentence completeness.
+## Citation and Usage Note
 
-## Citation and Attribution
+For a GitHub README, a formal academic citation is usually not necessary if:
 
-For a GitHub README, a formal academic citation is usually **not mandatory** when acknowledging an upstream open-source repository, as long as:
-
-1. the upstream project is clearly credited,
+1. the upstream repository is clearly credited,
 2. the original repository URL is provided,
 3. and the original license obligations are respected.
 
-However, if you later describe this project in a paper, thesis, or technical report, it is better to explicitly cite:
-
-- the upstream repository,
-- the ASR/TTS/translation components you rely on,
-- and any LLM service or model used in the pipeline.
+If this project is later described in a paper, thesis, or report, it is better to explicitly cite the upstream repository and the main ASR / TTS / LLM components used in the pipeline.
 
 ## Acknowledgments
 
@@ -187,9 +195,9 @@ This project is based on and inspired by:
 
 - the open-source `youtube-auto-dub` repository,
 - Whisper-based ASR,
-- LLM-assisted translation and rewriting,
+- LLM-assisted segmentation and translation,
 - and neural TTS components used in the dubbing pipeline.
 
 ## Disclaimer
 
-This repository is intended for research, engineering exploration, and educational use. Users are responsible for ensuring compliance with the terms of service, copyright rules, and platform policies associated with the source videos, models, and external services they use.
+This repository is intended for research, engineering exploration, and educational use. Users are responsible for ensuring compliance with platform policies, copyright rules, and the terms of service associated with the source videos, models, and external services they use.

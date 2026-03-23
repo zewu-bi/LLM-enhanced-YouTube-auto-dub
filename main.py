@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """YouTube Auto Sub - Automated Video Subtitling Pipeline."""
 
@@ -12,6 +13,22 @@ import torch
 import src.engines
 import src.media
 import src.youtube
+
+
+STRICT_SYNC_MAX_LAG = 0.0
+TTS_REWRITE_MAX_RETRIES = 2
+
+
+_META_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:translation|translated text|target text|current translation|revised translation|revision|result)(?:\s+is)?"
+    r"|"
+    r"(?:当前|本句|这一句)?(?:译文|翻译)(?:修订)?(?:结果)?(?:是|为)?"
+    r"|"
+    r"(?:修订后|修订版|译文修订|翻译结果|修订结果)"
+    r")\s*[：:]?\s*",
+    flags=re.I,
+)
 
 
 def _checkDeps() -> None:
@@ -44,38 +61,27 @@ def _cleanup() -> None:
 def _sanitize_tts_text(text: str) -> str:
     text = re.sub(r"\s+", " ", (text or "").strip())
     text = text.replace("“", '"').replace("”", '"').replace("’", "'")
+    prev = None
+    while text and text != prev:
+        prev = text
+        text = _META_PREFIX_RE.sub("", text).strip()
     text = re.sub(r"^[\-–—:;,.!?\s]+", "", text)
     text = re.sub(r"[\s]+$", "", text)
-    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
-    text = re.sub(r"(?<=[（《「『])\s+", "", text)
-    text = re.sub(r"\s+(?=[）》」』])", "", text)
     return text.strip()
 
 
 def _pick_tts_candidates(chunk: dict) -> list[str]:
-    candidates = []
-    primary = [chunk.get("trans_text", ""), _sanitize_tts_text(chunk.get("trans_text", ""))]
-    if not chunk.get("trans_text"):
-        primary.append(chunk.get("text", ""))
-    for value in primary:
+    candidates: list[str] = []
+    primary = chunk.get("subtitle_trans_text") or chunk.get("trans_text", "")
+    for value in [primary, _sanitize_tts_text(primary)]:
         value = _sanitize_tts_text(value)
         if value and value not in candidates:
             candidates.append(value)
+    if not candidates:
+        fallback = _sanitize_tts_text(chunk.get("text", ""))
+        if fallback:
+            candidates.append(fallback)
     return candidates
-
-
-def _tts_candidate_score(raw_dur: float, target_slot: float, low_limit: float, soft_limit: float, hard_limit: float) -> float:
-    score = abs(raw_dur - target_slot)
-    if raw_dur < low_limit:
-        # Too-short lines create dead air that timing cannot hide. Penalize this more strongly.
-        score += 0.8 + (low_limit - raw_dur) * 4.5
-    elif raw_dur < target_slot * 0.95:
-        score += (target_slot * 0.95 - raw_dur) * 1.2
-    if raw_dur > hard_limit:
-        score += 0.8 + (raw_dur - hard_limit) * 4.0
-    elif raw_dur > soft_limit:
-        score += (raw_dur - soft_limit) * 1.2
-    return score
 
 
 def main() -> None:
@@ -115,8 +121,7 @@ def main() -> None:
     engine = src.engines.Engine(device, translator_backend=args.translator, llm_model=args.llm_model)
 
     print(f"\n{'='*60}\nSTEP 1: DOWNLOADING CONTENT\n{'='*60}")
-    videoPath = src.youtube.downloadVideo(args.url, browser=args.browser, cookies_file=args.cookies)
-    audioPath = src.youtube.downloadAudio(args.url, browser=args.browser, cookies_file=args.cookies)
+    videoPath, audioPath = src.youtube.downloadMedia(args.url, browser=args.browser, cookies_file=args.cookies)
     print(f"[+] Video downloaded: {videoPath}")
     print(f"[+] Audio extracted: {audioPath}")
     video_duration = src.media.get_duration(videoPath)
@@ -127,20 +132,26 @@ def main() -> None:
     raw_segments = engine.transcribeSafe(audioPath, source_lang=args.source_lang)
     print(f"[+] Transcription complete: {len(raw_segments)} segments")
 
-    print(f"\n{'='*60}\nSTEP 3: SEMANTIC CHUNKING\n{'='*60}")
-    chunks = engine.semanticChunkSafe(raw_segments, source_lang=args.source_lang)
+    print(f"\n{'='*60}\nSTEP 3: INTELLIGENT CHUNKING\n{'='*60}")
+    if args.translator == "llm":
+        chunks = src.engines.llm_sentence_chunk(raw_segments, getattr(engine, "translator", None))
+    else:
+        chunks = src.engines.smartChunk(raw_segments)
+    chunks = src.engines.stitch_bad_chunk_boundaries(chunks)
     chunks = src.engines.enrich_chunks_with_timing_context(chunks)
     print(f"[+] Optimized {len(raw_segments)} raw segments into {len(chunks)} chunks")
 
-    print(f"\n{'='*60}\nSTEP 4: WINDOW-AWARE TRANSLATION ({args.lang.upper()})\n{'='*60}")
+    print(f"\n{'='*60}\nSTEP 4: TIMELINE-AWARE TRANSLATION ({args.lang.upper()})\n{'='*60}")
     texts = [c["text"] for c in chunks]
     translated_texts = engine.translateSafe(texts, args.lang, source_lang=args.source_lang, chunks=chunks)
+    translated_texts = src.engines.light_adjacent_repeat_cleanup(chunks, translated_texts, args.lang)
     for i, chunk in enumerate(chunks):
         translated = _sanitize_tts_text(translated_texts[i] if i < len(translated_texts) else "")
         if not translated:
             translated = _sanitize_tts_text(chunk.get("text", ""))
             print(f"[!] Empty translation for chunk {i}; falling back to source text.")
         chunk["trans_text"] = translated
+        chunk["subtitle_trans_text"] = translated
     if chunks:
         print(f"[*] Sample: {chunks[0]['text'][:50]!r} -> {chunks[0]['trans_text'][:50]!r}")
 
@@ -150,100 +161,54 @@ def main() -> None:
         chunk["processed_audio"] = None
         chunk["processed_audio_dur"] = 0.0
         chunk["raw_dur"] = max(0.01, float(chunk["end"] - chunk["start"]))
-
-        target_slot = max(0.2, float(chunk.get("soft_target_dur", chunk.get("slot_dur", chunk["end"] - chunk["start"]))))
-        slot_dur = max(0.2, float(chunk.get("slot_dur", chunk["end"] - chunk["start"])))
-        low_limit = max(min(target_slot * 0.86, target_slot - min(0.45, target_slot * 0.18)), slot_dur * 0.94)
-        soft_limit = max(target_slot * 1.02, target_slot + 0.02)
-        hard_limit = max(soft_limit + 0.10, min(target_slot + 0.45, target_slot * 1.14 + 0.10))
-
-        pending_candidates = _pick_tts_candidates(chunk)
-        seen_texts = set()
-        rewrite_count = 0
-        max_rewrites = 3 if args.translator == "llm" else 0
-        best_choice = None
-        last_duration = None
-
-        while pending_candidates or rewrite_count < max_rewrites:
-            if pending_candidates:
-                tts_text = _sanitize_tts_text(pending_candidates.pop(0))
-            else:
-                if last_duration is not None and last_duration < low_limit:
-                    instruction = (
-                        f"The previous dubbed line became too short and left too much silence. Aim for about {target_slot:.2f} seconds "
-                        f"and not shorter than about {low_limit:.2f} seconds. Keep the sentence complete, make it a little fuller and more natural, "
-                        "but do not add new information."
-                    )
-                else:
-                    instruction = (
-                        f"The previous dubbed line was too long for its slot. Aim for about {target_slot:.2f} seconds, "
-                        f"ideally not shorter than about {low_limit:.2f} seconds. Keep the sentence complete, shorten only as much as needed, "
-                        "and keep it natural and easy to say."
-                    )
-                tts_text = _sanitize_tts_text(
-                    engine.rewrite_dub_text_with_context(
-                        chunk_index=i,
-                        chunks=chunks,
-                        target_lang=args.lang,
-                        source_lang=args.source_lang,
-                        instruction=instruction,
-                        current_translation=chunk.get("trans_text", ""),
-                    )
-                )
-                rewrite_count += 1
-                if not tts_text or tts_text in seen_texts:
-                    continue
-                print(f"[TTS RETRANS] idx={i} -> {tts_text[:60]!r}")
-
-            if not tts_text or tts_text in seen_texts:
+        candidates = _pick_tts_candidates(chunk)
+        if not candidates:
+            continue
+        lower, ideal, upper = src.engines._timing_band_for_chunk(chunk, max_local_lag=STRICT_SYNC_MAX_LAG)
+        best = None
+        attempt_queue = list(candidates)
+        seen = set(attempt_queue)
+        attempts = 0
+        while attempt_queue and attempts < 8:
+            tts_text = _sanitize_tts_text(attempt_queue.pop(0))
+            if not tts_text:
                 continue
-            seen_texts.add(tts_text)
-
-            attempt_idx = len(seen_texts) - 1
-            tts_path = src.engines.TEMP_DIR / f"tts_{i:04d}_{attempt_idx}.mp3"
-            tts_rate = engine.calcRate(tts_text, target_slot, original_text=chunk.get("text", ""))
+            tts_path = src.engines.TEMP_DIR / f"tts_{i:04d}_{attempts}.mp3"
+            tts_rate = engine.calcRate(tts_text, ideal, original_text=chunk.get("text", ""))
             try:
                 asyncio.run(engine.synthesize(tts_text, args.lang, tts_path, gender=args.gender, rate=tts_rate))
                 raw_dur = src.media.get_duration(tts_path)
                 if raw_dur <= 0.03:
-                    raise RuntimeError("Unreadable or near-empty TTS output")
-                score = _tts_candidate_score(raw_dur, target_slot, low_limit, soft_limit, hard_limit)
-                candidate = {
+                    attempts += 1
+                    continue
+                score = abs(raw_dur - ideal)
+                if raw_dur < lower:
+                    score += (lower - raw_dur) * 2.2
+                elif raw_dur > upper:
+                    score += (raw_dur - upper) * 3.0
+                candidate_info = {
                     "tts_text": tts_text,
                     "tts_path": tts_path,
                     "raw_dur": raw_dur,
-                    "tts_rate": tts_rate,
                     "score": score,
                 }
-                if best_choice is None or score + 1e-6 < best_choice["score"]:
-                    best_choice = candidate
-                last_duration = raw_dur
-                if low_limit <= raw_dur <= soft_limit:
+                if best is None or score < best["score"]:
+                    best = candidate_info
+                if lower - 0.02 <= raw_dur <= upper + 0.02:
+                    best = candidate_info
                     break
-                if ((raw_dur > hard_limit) or (raw_dur < low_limit)) and args.translator == "llm" and rewrite_count < max_rewrites:
-                    continue
             except Exception as e:
-                print(f"[!] TTS failed for chunk {i} candidate {attempt_idx + 1}: {e}")
-
-        if best_choice is not None:
-            chunk["trans_text"] = best_choice["tts_text"]
-            chunk["tts_text"] = best_choice["tts_text"]
-            chunk["tts_raw_audio"] = best_choice["tts_path"]
-            chunk["raw_dur"] = best_choice["raw_dur"]
-            chunk["tts_rate"] = best_choice["tts_rate"]
-            if best_choice["raw_dur"] > hard_limit:
-                print(
-                    f"[*] Chunk {i} still long after rewrite attempts: raw={best_choice['raw_dur']:.2f}s, "
-                    f"target={target_slot:.2f}s. Keeping full sentence and letting timing plan absorb the remainder."
-                )
+                print(f"[!] TTS failed for chunk {i} attempt {attempts + 1}: {e}")
+            attempts += 1
+        if best is not None:
+            chunk["tts_text"] = best["tts_text"]
+            chunk["tts_raw_audio"] = best["tts_path"]
+            chunk["raw_dur"] = best["raw_dur"]
         else:
-            if last_duration is not None:
-                print(f"[!] No acceptable TTS candidate for chunk {i}; last raw duration was {last_duration:.2f}s.")
-            else:
-                print(f"[!] No readable TTS audio for chunk {i}; will insert silence fallback.")
+            print(f"[!] No readable TTS audio for chunk {i}; will insert silence fallback.")
 
-    print(f"\n{'='*60}\nSTEP 6: FLEXIBLE DUB TIMING PLAN\n{'='*60}")
-    chunks = src.engines.plan_sync_first_dub_timing(chunks, video_duration=video_duration)
+    print(f"\n{'='*60}\nSTEP 6: AUDIO TIMING PLAN\n{'='*60}")
+    chunks = src.engines.plan_sync_first_dub_timing(chunks, video_duration=video_duration, max_shift=STRICT_SYNC_MAX_LAG)
     for i, chunk in enumerate(chunks):
         raw_audio = chunk.get("tts_raw_audio")
         if not raw_audio:
@@ -259,14 +224,35 @@ def main() -> None:
             actual_dur = max(0.01, chunk.get("raw_dur", target_dur) / max(speed, 1e-6))
         chunk["processed_audio_dur"] = actual_dur
 
-    chunks = src.engines.finalize_dub_timing_from_audio(chunks, video_duration=video_duration)
+    for _ in range(2):
+        chunks = src.engines.apply_local_drift_correction(chunks, video_duration=video_duration, max_local_lag=STRICT_SYNC_MAX_LAG)
+        needs_reprocess = False
+        for i, chunk in enumerate(chunks):
+            if not chunk.get("needs_reprocess") or not chunk.get("tts_raw_audio"):
+                continue
+            needs_reprocess = True
+            corrected_path = src.media.process_audio_for_slot(
+                chunk["tts_raw_audio"],
+                float(chunk.get("dub_speed", 1.0)),
+                max(0.01, float(chunk.get("dub_end", chunk.get("end", 0.0))) - float(chunk.get("dub_start", chunk.get("start", 0.0)))),
+                suffix=f"corr_{i:04d}",
+            )
+            chunk["processed_audio"] = corrected_path
+            corrected_dur = src.media.get_duration(corrected_path)
+            if corrected_dur <= 0.01:
+                corrected_dur = max(0.01, float(chunk.get("raw_dur", 0.0)) / max(float(chunk.get("dub_speed", 1.0)), 1e-6))
+            chunk["processed_audio_dur"] = corrected_dur
+            chunk.pop("needs_reprocess", None)
+        chunks = src.engines.finalize_dub_timing_from_audio(chunks, video_duration=video_duration, max_local_lag=STRICT_SYNC_MAX_LAG)
+        if not needs_reprocess:
+            break
 
     if video_duration > 0 and chunks:
         last = chunks[-1]
         overflow = float(last.get("dub_end", 0.0)) - max(0.0, video_duration - 0.03)
         if overflow > 0.02 and last.get("processed_audio"):
             prev_end = float(chunks[-2].get("dub_end", 0.0)) if len(chunks) > 1 else 0.0
-            earliest_start = max(0.0, float(last.get("start", 0.0)) - min(1.0, float(last.get("prev_share", 0.0))))
+            earliest_start = max(0.0, float(last.get("start", 0.0)))
             earliest_start = max(earliest_start, prev_end + 0.03)
             allowed = max(0.20, (video_duration - 0.03) - earliest_start)
             current_dur = max(0.01, float(last.get("processed_audio_dur", 0.0)))
@@ -279,10 +265,11 @@ def main() -> None:
                 last["processed_audio_dur"] = max(0.01, src.media.get_duration(processed_path))
                 last["dub_speed"] = new_speed
                 chunks[-1] = last
-                chunks = src.engines.finalize_dub_timing_from_audio(chunks, video_duration=video_duration)
+                chunks = src.engines.finalize_dub_timing_from_audio(chunks, video_duration=video_duration, max_local_lag=STRICT_SYNC_MAX_LAG)
 
+    display_segments = src.engines.build_display_segments(chunks)
     subtitle_path = src.engines.TEMP_DIR / "subtitles.srt"
-    src.media.generate_srt(chunks, subtitle_path)
+    src.media.generate_srt(display_segments, subtitle_path)
     print(f"[+] Subtitles generated: {subtitle_path}")
 
     concat_file = src.engines.TEMP_DIR / "concat_manifest.txt"

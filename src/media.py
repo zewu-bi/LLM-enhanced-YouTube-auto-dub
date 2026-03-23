@@ -146,17 +146,24 @@ def render_video(video_path: Path, concat_file: Optional[Path], output_path: Pat
     subprocess.run(cmd, check=True, timeout=None)
 
 
-def generate_srt(segments: List[Dict], output_path: Path) -> None:
+def generate_srt(segments: List[Dict], output_path: Path, bilingual: bool = True) -> None:
     if not segments:
         return
-    ordered = sorted(segments, key=lambda x: float(x.get("dub_start", x["start"])))
+    ordered = sorted(segments, key=lambda x: float(x.get("display_start", x.get("dub_start", x.get("start", 0.0)))))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         for i, segment in enumerate(ordered, 1):
-            start = _format_timestamp_srt(float(segment.get("dub_start", segment["start"])))
-            end = _format_timestamp_srt(float(segment.get("dub_end", segment["end"])))
-            text = (segment.get("trans_text") or segment.get("text") or "").strip()
-            f.write(f"{i}\n{start} --> {end}\n{text}\n\n")
+            start_s = float(segment.get("display_start", segment.get("dub_start", segment.get("start", 0.0))))
+            end_s = float(segment.get("display_end", segment.get("dub_end", segment.get("end", start_s))))
+            start = _format_timestamp_srt(start_s)
+            end = _format_timestamp_srt(end_s)
+            trans_text = (segment.get("display_trans_text") or segment.get("trans_text") or "").strip()
+            src_text = (segment.get("display_source_text") or segment.get("text") or "").strip()
+            if bilingual and trans_text and src_text and trans_text != src_text:
+                block_text = trans_text + "\n" + src_text
+            else:
+                block_text = trans_text or src_text
+            f.write(str(i) + "\n" + start + " --> " + end + "\n" + block_text + "\n\n")
 
 
 def _format_timestamp_srt(seconds: float) -> str:
